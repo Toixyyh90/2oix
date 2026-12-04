@@ -2,7 +2,7 @@
 """Binance opportunity scanner -> Telegram alerts. ALERTS ONLY. No trading, no Binance keys.
 Env: TELEGRAM_BOT_TOKEN (required unless --dry-run), TELEGRAM_CHAT_ID (optional; if empty, first /start locks the bot to that chat).
 """
-import os, sys, time, json, threading, argparse, traceback, collections
+import os, sys, time, json, math, threading, argparse, traceback, collections
 from collections import deque
 import requests
 
@@ -18,6 +18,8 @@ DEFAULTS = {
     "min_1m_usd": 50_000.0,       # minimum dollar volume per minute
     "pump_step": 3.0,             # after the first alert: another alert only on a NEW HIGH at least this % above the last alert
     "pump_reset_min": 120,        # minutes without alerts before the coin can start a fresh "first" alert
+    "rsi_warn": 80.0,            # 🚀 alerts: warn when 1m RSI is at/above this (0 = off). Does not change the trigger.
+    "pre_on": True, "pre_min_p": 0.14, "pre_every": 120, "pre_top": 150, "pre_cooldown_min": 180, "pre_max_per_hour": 4, "pre_futures": True,
     "pump_max_per_min": 2, "pump_down": False, "legacy_signals": False,
     "cooldown_min": 60,     # same coin no more than once per this many minutes
     "min_score": 2,         # 1 weak, 2 medium, 3 strong. mode "strong" = 3
@@ -25,6 +27,26 @@ DEFAULTS = {
     "scan_every": 10, "deep_every": 300, "deep_top": 150,
     "paused": False, "new_listings": True,
 }
+# ---------- calibrated rating models (fitted on real Binance data, embedded) ----------
+# 🚀 model: logistic on 176 real first-alerts (10 days, ~139 liquid coins). Features:
+# [move %, volume surge x100, log10($/min), RSI/100, 30min breakout 0/1, 1h change %].
+# Outcome: price reached +3% above the alert within 1h. Test AUC ~0.68-0.77 (small sample, honest range).
+PUMP_MU = [4.503647405961126, 84.02382603928432, 5.014917734778842, 0.7634168048167694, 0.6647727272727273, 4.924691543607159]
+PUMP_SD = [5.054361880788943, 687.5796604244418, 0.3920778790095467, 0.1299513132173324, 0.4720698553679395, 7.614736292867451]
+PUMP_W = [0.07387049837718812, 1.5470167661101697, 0.17096594092388412, -0.3110495085920212, -0.5559668830634436, 0.16378851106013415, 0.17882443275123933]
+# Backtest bands by predicted probability: (band upper bound, n, % reached +3% within 1h, % reached +5% within 1h)
+PUMP_BANDS = [(0.35, 29, 20.7, 13.8), (0.50, 70, 44.3, 27.1), (0.65, 54, 57.4, 35.2), (1.01, 23, 78.3, 52.2)]
+# 🎯 model: logistic on 898k flat-price 5m samples (28 days, 139 liquid coins). Test AUC 0.78.
+# Features: 6 flags [squeeze, vol_up_flat, near_high, buy_flow, vs_btc, dormant_spike] then
+# 6 continuous [log squeeze, log vol ratio, price/4h-high, buy ratio, vs-BTC %, log 15m vol ratio].
+# Outcome: +3% within 1h. NOTE: dominated by distance-below-4h-high (a volatility effect), not the squeeze.
+PRE_MU = [0.14662263023085734, 0.15741022121741377, 0.6931920516237045, 0.36522524147128005, 0.044580768901103913, 0.0285657991845022, -0.20958327487034914, -0.3680794972518928, 0.9875481860461957, 0.4923954113475241, 0.010921258362414997, -0.483879442908783]
+PRE_SD = [0.35372932482728836, 0.3641871005409488, 0.4611689843366774, 0.4814932662301856, 0.20638150197775215, 0.16658269608352785, 0.5105981007451064, 0.8657662251162987, 0.012169583060969548, 0.19188389854025897, 0.588480889548819, 0.9662427062133333]
+PRE_W = [-4.44012706416339, -0.09183299646837369, -0.11206911156932096, -0.15937395401636495, -0.10607408866537868, 0.20039238378490373, -0.050272386085104794, -0.05452068587639627, 0.11430601892722374, -0.4883085668410417, 0.12289265747376703, 0.022084607269486717, 0.11992816831673377]
+# Backtest bands by predicted probability: (band upper bound, n, % +3%/1h, % +5%/2h, % +10%/2h)
+PRE_BANDS = [(0.15, 4918, 14.4, 9.3, 1.3), (0.20, 1726, 14.8, 9.8, 2.4), (0.30, 1771, 13.5, 11.7, 2.9), (1.01, 1110, 21.2, 17.8, 6.0)]
+PRE_BASE = (1.6, 1.1, 0.16)   # any quiet coin: % +3%/1h, +5%/2h, +10%/2h
+# Live outcomes replace these tables once >= 20 live alerts land in a band (see pump_hist_line/pre_hist_line).
 LOCK = threading.Lock()
 S = {"cfg": dict(DEFAULTS), "chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""), "alerts": [], "stats": {}, "offset": 0}
 DRY = False
@@ -51,7 +73,9 @@ def save():
 def tg(method, **p):
     r = requests.post(f"https://api.telegram.org/bot{TOKEN}/{method}", json=p, timeout=40)
     return r.json()
-def send(text, buttons=None):
+MENU = {"keyboard": [["📊 الحالة", "📈 الإحصائيات", "🧪 تجربة"], ["⏸ إيقاف", "▶️ تشغيل", "🎯 المراقبة"], ["🔥 الوضع", "⚙️ الإعدادات", "❓ الأوامر"]],
+        "resize_keyboard": True, "is_persistent": True}
+def send(text, buttons=None, menu=False):
     """Returns True only if Telegram accepted the message. Errors are logged and kept in health['last_error']."""
     if DRY or not TOKEN:
         print("\n[ALERT]", text, "\n", buttons or ""); return True
@@ -59,6 +83,7 @@ def send(text, buttons=None):
         health["last_error"] = "no owner chat yet: send /start to the bot"; print(health["last_error"]); return False
     p = {"chat_id": S["chat_id"], "text": text, "disable_web_page_preview": True}
     if buttons: p["reply_markup"] = {"inline_keyboard": [buttons]}
+    elif menu: p["reply_markup"] = MENU
     for attempt in range(2):
         try:
             r = tg("sendMessage", **p)
@@ -257,17 +282,23 @@ def emit_pump(sym, kind, info):
     if len(q) >= c["pump_max_per_min"] or len(glob_times) >= 15: return False
     up = info["dir"] == "up"; aid = f"{int(now)}{sym}"
     if kind == "first":
+        info["strength"] = pump_strength(info)
         body = f"{info['move']:+.1f}% في {info['win']}د (من {fmt_price(info['ref'])}) | حجم +{info['surge_pct']:.0f}% | {fmt_usd(info['usd'])}/د"
+        extra = ("\n✓ " + " | ".join(info["confirm"])) if info.get("confirm") else ""
+        if info.get("warn"): extra += "\n⚠️ " + info["warn"]
+        extra += f"\n⭐ قوة {info['strength']}/10 | " + (pump_hist_line(info["prob"]) if up else "الإحصائية محسوبة من تنبيهات الصعود")
     else:
+        st_ = pump_anchor[sym].get("strength"); pr_ = pump_anchor[sym].get("prob")
         body = f"قمة جديدة: {info['from_first']:+.1f}% من أول تنبيه"
-    extra = ("\n✓ " + " | ".join(info["confirm"])) if info.get("confirm") else ""
+        extra = (f"\n⭐ قوة أول تنبيه {st_}/10 | " + pump_hist_line(pr_)) if st_ and pr_ is not None else ""
+        info["strength"] = st_; info["prob"] = pr_
     txt = f"{'🚀' if up else '🔻'} {sym[:-4]}/USDT {fmt_price(info['price'])}\n{body}{extra}\n{link(sym)}"
     if send(txt, [{"text": "👍", "callback_data": f"fb:{aid}:up"}, {"text": "👎", "callback_data": f"fb:{aid}:down"}]):
         q.append(now); glob_times.append(now)
-        if kind == "first": pump_anchor[sym] = {"price": info["price"], "first": info["price"], "ts": now, "dir": info["dir"]}
+        if kind == "first": pump_anchor[sym] = {"price": info["price"], "first": info["price"], "ts": now, "dir": info["dir"], "strength": info["strength"], "prob": info["prob"]}
         else: pump_anchor[sym]["price"] = info["price"]; pump_anchor[sym]["ts"] = now
         S["alerts"].append({"id": aid, "sym": sym, "dir": info["dir"], "price": info["price"], "ts": now, "score": 3, "kinds": ["pump"],
-                            "fb": None, "r1h": None, "r24h": None, "msg": kind == "first"})
+                            "fb": None, "r1h": None, "r24h": None, "msg": kind == "first", "strength": info["strength"], "prob": info.get("prob")})
         save(); return True
     return False
 
@@ -279,18 +310,56 @@ def fetch_vols(sym):
     return vols, [float(x[4]) for x in k], [float(x[2]) for x in k]
 
 def confirmations(sym, info, closes, highs):
-    """Optional extra line, never a trigger. Only mentions indicators that AGREE with the alert direction."""
-    out = []; up = info["dir"] == "up"; now = time.time()
+    """Optional extra lines, never a trigger. Only indicators that AGREE with the alert direction are shown; overbought RSI becomes a warning."""
+    out = []; up = info["dir"] == "up"; now = time.time(); warn = None; r = None
     r = rsi(closes) if len(closes) >= 15 else None
-    if r is not None and ((up and r >= 58) or (not up and r <= 42)): out.append(f"RSI {r:.0f}")
+    rw = S["cfg"]["rsi_warn"]
+    if r is not None:
+        if up and rw and r >= rw: warn = f"RSI {r:.0f} عالي جداً، ممكن الحركة متأخرة"
+        elif (up and r >= 58) or (not up and r <= 42): out.append(f"RSI {r:.0f}")
     prior = highs[-31:-1] if up else [float(x) for x in closes[-31:-1]]
     if len(prior) >= 10 and ((up and info["price"] > max(prior)) or (not up and info["price"] < min(prior))):
         out.append("كسر " + ("قمة" if up else "قاع") + " 30د")
     h1 = price_ago(sym, 3600, now)
+    h1m = None
     if h1:
-        m = pct(info["price"], h1)
+        m = pct(info["price"], h1); h1m = m
         if (up and m >= 2) or (not up and m <= -2): out.append(f"اتجاه الساعة {m:+.1f}%")
-    return out
+    brk = len(prior) >= 10 and ((up and info["price"] > max(prior)) or (not up and info["price"] < min(prior)))
+    return {"lines": out, "warn": warn, "rsi": r, "brk": brk, "h1": h1m}
+
+def pump_prob(info):
+    """Calibrated continuation probability (P of reaching +3% within 1h) from the embedded logistic model.
+    Falls back to a neutral 0.45 if a feature is missing."""
+    try:
+        up = info["dir"] == "up"
+        rsi_v = info.get("rsi"); rsi_v = (rsi_v / 100.0) if rsi_v is not None else 0.5
+        h1 = info.get("h1"); h1 = (h1 if up else -h1) if h1 is not None else 0.0
+        x = [abs(info.get("move", 0)), info.get("surge_pct", 0) / 100.0, math.log10(max(info.get("usd", 1), 1)),
+             rsi_v, 1.0 if info.get("brk") else 0.0, h1]
+        z = PUMP_W[0] + sum(PUMP_W[i + 1] * (x[i] - PUMP_MU[i]) / PUMP_SD[i] for i in range(6))
+        return 1 / (1 + math.exp(-max(-30, min(30, z))))
+    except Exception:
+        return 0.45
+
+def pump_strength(info):
+    p = info.get("prob")
+    if p is None: p = pump_prob(info); info["prob"] = p
+    return max(1, min(10, int(p * 10 + 0.5)))
+
+def pump_band(p):
+    for hi, n, p3, p5 in PUMP_BANDS:
+        if p < hi: return hi, n, p3, p5
+    return PUMP_BANDS[-1]
+
+def pump_hist_line(prob):
+    hi = pump_band(prob)[0]
+    live = [a for a in S["alerts"] if a["kinds"] == ["pump"] and a.get("msg") and a.get("r1h") and a.get("prob") is not None and pump_band(a["prob"])[0] == hi]
+    if len(live) >= 20:
+        n = len(live); c = 100 * sum(a["r1h"].get("max", 0) >= 3 for a in live) / n; c5 = 100 * sum(a["r1h"].get("max", 0) >= 5 for a in live) / n
+        return f"تاريخياً (مباشر، n={n}): كملت +3% خلال ساعة في {c:.0f}%، +5% في {c5:.0f}%"
+    _, n, p3, p5 = pump_band(prob)
+    return f"تاريخياً (باكتست، n={n}): كملت +3% خلال ساعة في {p3:.0f}%، +5% في {p5:.0f}%"
 
 def pump_scan():
     c = S["cfg"]
@@ -317,7 +386,9 @@ def pump_scan():
     for sym, (vols, closes, highs) in res.items():
         kind, info = pump_decide(hist[sym], vols, now, pump_anchor.get(sym), c)
         if kind == "first":
-            try: info["confirm"] = confirmations(sym, info, closes, highs)
+            try:
+                cf = confirmations(sym, info, closes, highs)
+                info["confirm"] = cf["lines"]; info["warn"] = cf["warn"]; info["rsi"] = cf["rsi"]; info["brk"] = cf["brk"]; info["h1"] = cf["h1"]
             except Exception: info["confirm"] = []
             emit_pump(sym, kind, info)
 
@@ -351,6 +422,122 @@ def backtest(sym, hours=16, k=None):
         elif kind == "step": anchor["price"] = p; anchor["ts"] = t; out.append((t, kind, p, info))
     return out, k
 
+# ---------- 🎯 pre-breakout WATCHLIST (separate from the 🚀 filter). Low measured hit rate: shown with its historical rate. ----------
+pre_last = {}; pre_times = deque(maxlen=50)
+PRE_NAMES = {"squeeze": "ضغط سعر (نطاق ضيق)", "vol_up_flat": "حجم يرتفع والسعر ثابت", "near_high": "قرب قمة 4س", "buy_flow": "شراء مسيطر", "vs_btc": "أقوى من BTC", "dormant_spike": "حجم مفاجئ في عملة هادية",
+             "book": "دفتر الأوامر: طلبات شراء أكثر", "oi": "الفيوتشرز OI يزيد", "funding": "التمويل قرب الصفر/سالب"}
+def pre_features(k, bch):
+    """Pure. k = 5m klines (>=172, last one still forming is dropped), bch = BTC 1h change (fraction) over the same closed candles.
+    Returns (flat, p, flags, detail): flat = quiet-coin gate, p = calibrated model probability of +3% within 1h."""
+    k = k[:-1]                      # drop the still-forming candle: model was fitted on closed candles only
+    i = len(k) - 1
+    if i < 170: return False, 0.0, {}, {}
+    c = [float(x[4]) for x in k]; h = [float(x[2]) for x in k]; l = [float(x[3]) for x in k]; qv = [float(x[7]) for x in k]; tb = [float(x[10]) for x in k]
+    p_ = c[i]
+    def rng(e): return max(h[e - 11:e + 1]) - min(l[e - 11:e + 1])
+    base = sum(rng(i - 12 * j - 12) for j in range(1, 13)) / 12
+    sq = rng(i) / max(base, 1e-9)
+    ch1h = p_ / c[i - 12] - 1; ch25 = p_ / c[i - 5] - 1
+    flat = abs(ch1h) <= 0.015 and abs(ch25) < 0.01
+    q72 = max(sum(qv[i - 77:i - 5]) / 72, 1.0)
+    vr = (sum(qv[i - 5:i + 1]) / 6) / q72; vr15 = (sum(qv[i - 2:i + 1]) / 3) / q72
+    buy = sum(tb[i - 5:i + 1]) / max(sum(qv[i - 5:i + 1]), 1.0)
+    near = p_ / max(h[i - 47:i + 1])
+    rel = ch1h - bch
+    flags = {"squeeze": sq <= 0.5, "vol_up_flat": 1.5 <= vr <= 8, "near_high": near >= 0.985, "buy_flow": buy >= 0.55,
+             "vs_btc": rel >= 0.01 and ch1h < 0.03, "dormant_spike": vr15 >= 4 and abs(ch25) < 0.015}
+    x = [1.0 if flags[k2] else 0.0 for k2 in ("squeeze", "vol_up_flat", "near_high", "buy_flow", "vs_btc", "dormant_spike")]
+    x += [math.log(min(max(sq, 0.05), 5)), math.log(min(max(vr, 0.1), 20)), min(max(near, 0.9), 1.0), buy,
+          min(max(rel * 100, -5), 5), math.log(min(max(vr15, 0.1), 30))]
+    z = PRE_W[0] + sum(PRE_W[j + 1] * (x[j] - PRE_MU[j]) / PRE_SD[j] for j in range(12))
+    p = 1 / (1 + math.exp(-max(-30, min(30, z))))
+    d = {"buy": buy, "vs_btc": rel * 100, "vr": vr}
+    return flat, p, flags, d
+
+def live_extras(sym, price):
+    """Live-only signals: order-book imbalance (spot), futures open interest and funding. Futures calls may be blocked by region: skipped silently."""
+    f = {}
+    try:
+        bk = get("/api/v3/depth", symbol=sym, limit=100)
+        bids = sum(float(q) for pr, q in bk["bids"] if float(pr) >= price * 0.99); asks = sum(float(q) for pr, q in bk["asks"] if float(pr) <= price * 1.01)
+        if asks > 0 and bids / asks >= 1.5: f["book"] = True
+    except Exception: pass
+    if S["cfg"]["pre_futures"] and health.get("fapi_ok", True):
+        try:
+            r = requests.get("https://fapi.binance.com/futures/data/openInterestHist", params={"symbol": sym, "period": "5m", "limit": 13}, timeout=8)
+            if r.status_code in (451, 403): health["fapi_ok"] = False
+            elif r.status_code == 200 and len(r.json()) >= 13:
+                j = r.json(); oi0, oi1 = float(j[0]["sumOpenInterest"]), float(j[-1]["sumOpenInterest"])
+                if oi0 > 0 and oi1 / oi0 >= 1.03: f["oi"] = True
+            r = requests.get("https://fapi.binance.com/fapi/v1/premiumIndex", params={"symbol": sym}, timeout=8)
+            if r.status_code == 200 and float(r.json()["lastFundingRate"]) <= 0.0001: f["funding"] = True
+        except Exception: pass
+    return f
+
+def pre_hist_line(p):
+    hi = None
+    for u, n, p3, p5, p10 in PRE_BANDS:
+        if p < u: hi = u; break
+    hi = hi or PRE_BANDS[-1][0]
+    live = [a for a in S["alerts"] if a["kinds"] == ["pre"] and a.get("r2h") and a.get("prob") is not None
+            and next((u for u, *_ in PRE_BANDS if a["prob"] < u), PRE_BANDS[-1][0]) == hi]
+    if len(live) >= 20:
+        n = len(live)
+        r5 = 100 * sum(a["r2h"]["max"] >= 5 for a in live) / n; r10 = 100 * sum(a["r2h"]["max"] >= 10 for a in live) / n
+        return f"تاريخياً (مباشر، n={n}): +5% خلال ساعتين في {r5:.0f}%، +10% في {r10:.1f}%"
+    n, p3, p5, p10 = next((n, p3, p5, p10) for u, n, p3, p5, p10 in PRE_BANDS if u == hi)
+    return (f"تاريخياً (باكتست، n={n}): +3% خلال ساعة في {p3:.0f}%، +5% خلال ساعتين في {p5:.0f}%، +10% في {p10:.1f}%"
+            f"\n(للمقارنة أي عملة هادية: {PRE_BASE[0]:.0f}% و {PRE_BASE[1]:.0f}% و {PRE_BASE[2]:.2f}%)")
+
+def emit_pre(sym, p, flags, price, detail):
+    now = time.time(); c = S["cfg"]
+    while pre_times and now - pre_times[0] > 3600: pre_times.popleft()
+    if len(pre_times) >= c["pre_max_per_hour"] or now - pre_last.get(sym, 0) < c["pre_cooldown_min"] * 60: return False
+    if sym in pump_anchor: return False
+    if not DRY and TOKEN and not S["chat_id"]: return False
+    n, p3 = next((n, p3) for u, n, p3, *_ in PRE_BANDS if p < u) if p < PRE_BANDS[-1][0] else (PRE_BANDS[-1][1], PRE_BANDS[-1][2])
+    strength = max(1, round(p3 / 10))
+    extras = live_extras(sym, price)
+    names = [PRE_NAMES[k2] + (f" {detail['buy']*100:.0f}%" if k2 == "buy_flow" else f" {detail['vs_btc']:+.1f}%" if k2 == "vs_btc" else "") for k2, v in flags.items() if v]
+    names += [PRE_NAMES[k2] for k2 in ("book", "oi", "funding") if extras.get(k2)]
+    aid = f"{int(now)}{sym}"
+    txt = (f"🎯 {sym[:-4]}/USDT {fmt_price(price)}  (قائمة مراقبة)\n"
+           + ("✓ " + " | ".join(names) + "\n" if names else "")
+           + f"⭐ قوة {strength}/10 | " + pre_hist_line(p) + "\nإشارة مراقبة وليست توقع.\n" + link(sym))
+    if send(txt, [{"text": "👍", "callback_data": f"fb:{aid}:up"}, {"text": "👎", "callback_data": f"fb:{aid}:down"}]):
+        pre_last[sym] = now; pre_times.append(now)
+        S["alerts"].append({"id": aid, "sym": sym, "dir": "up", "price": price, "ts": now, "score": 2, "kinds": ["pre"], "fb": None, "r1h": None, "r24h": None,
+                            "msg": False, "strength": strength, "prob": p, "r2h": None})
+        save(); return True
+    return False
+
+def pre_scan():
+    c = S["cfg"]
+    if c["paused"] or not c["pre_on"]: return
+    now = time.time()
+    if now - health.get("last_pre", 0) < c["pre_every"]: return
+    health["last_pre"] = now
+    names = sorted([s for s in symbols_known if qvol.get(s, 0) >= c["min_qvol"]], key=lambda s: -qvol[s])[:c["pre_top"]]
+    try:
+        bk = [float(x[4]) for x in get("/api/v3/klines", symbol="BTCUSDT", interval="5m", limit=15)][:-1]
+        bch = bk[-1] / bk[-13] - 1
+    except Exception: return
+    res = {}
+    def work(sym):
+        try: res[sym] = get("/api/v3/klines", symbol=sym, interval="5m", limit=200)
+        except Exception: pass
+    ths = [threading.Thread(target=work, args=(x,)) for x in names]
+    for i in range(0, len(ths), 12):
+        for t in ths[i:i + 12]: t.start()
+        for t in ths[i:i + 12]: t.join()
+    cands = []
+    for sym, k in res.items():
+        try: flat, p, f, d = pre_features(k, bch)
+        except Exception: continue
+        if flat and p >= c["pre_min_p"]: cands.append((p, sym, f, d, float(k[-2][4])))
+    for p, sym, f, d, price in sorted(cands, key=lambda x: -x[0])[:12]:
+        emit_pre(sym, p, f, price, d)
+
 def check_listings():
     global symbols_known
     try: new = usdt_symbols()
@@ -370,26 +557,36 @@ def btc_guard():
         send(f"⚠️ البيتكوين نزل {pct(h[-1][1], a):.1f}% في آخر ساعة. أغلب العملات غالباً بتتبعو، انتبهي.")
 
 def follow_up():
-    """After 1h and 24h tell her whether the alert direction was right."""
-    now = time.time(); changed = False
+    """Silent bookkeeping (no messages): after 1h (and 2h for 🎯) record how each alert continued; feeds /stats and the live hit-rate lines."""
+    now = time.time(); changed = False; n = 0
     for a in S["alerts"]:
-        for key, secs in (("r1h", 3600), ("r24h", 86400)):
-            if a[key] is None and now - a["ts"] >= secs:
-                p = hist.get(a["sym"]); 
+        if n >= 6: break
+        pre = a["kinds"] == ["pre"]
+        try:
+            if a["r1h"] is None and now - a["ts"] >= 3600:
+                p = hist.get(a["sym"])
                 if not p: continue
-                m = pct(p[-1][1], a["price"]); ok = (m > 0) == (a["dir"] == "up")
-                a[key] = {"move": round(m, 2), "ok": ok}; changed = True
+                m = pct(p[-1][1], a["price"]); ok = (m > 0) == (a["dir"] == "up"); mx = 0.0
+                try:
+                    k = get("/api/v3/klines", symbol=a["sym"], interval="1m", startTime=int(a["ts"] * 1000), limit=61)
+                    mx = max(pct(float(x[2]), a["price"]) for x in k) if k else 0.0
+                except Exception: pass
+                a["r1h"] = {"move": round(m, 2), "ok": ok, "max": round(mx, 2)}; changed = True; n += 1
                 st = S["stats"].setdefault("types", {})
-                for k in set(a["kinds"]):
-                    e = st.setdefault(k, {"n": 0, "ok": 0}); 
-                    if key == "r1h": e["n"] += 1; e["ok"] += ok
-                if a.get("msg", True) and (key == "r1h" or abs(m) >= 3):
-                    send(f"{'✅' if ok else '❌'} متابعة {a['sym'][:-4]} بعد {'ساعة' if key=='r1h' else 'يوم'}: {m:+.1f}% ({'كان صح' if ok else 'كان غلط'})")
+                for kd in set(a["kinds"]):
+                    e = st.setdefault(kd, {"n": 0, "ok": 0}); e["n"] += 1; e["ok"] += ok
+            if pre and a.get("r2h") is None and now - a["ts"] >= 7200:
+                k = get("/api/v3/klines", symbol=a["sym"], interval="5m", startTime=int(a["ts"] * 1000), limit=25)
+                a["r2h"] = {"max": round(max(pct(float(x[2]), a["price"]) for x in k), 2)} if k else {"max": 0.0}; changed = True; n += 1
+        except Exception as e: health["last_error"] = f"follow_up {a['sym']}: {e!r}"
     if changed: save()
 
 # ---------- commands ----------
-HELP = ("الأوامر:\n/status حالة البوت\n/settings الإعدادات\n/set <اسم> <قيمة> مثال: /set move1m 3\n"
-        "/mode strong (قوية بس) أو /mode all\n/pause و /resume\n/test تنبيه تجريبي للتأكد إنو بيوصل\n/stats أداء التنبيهات (والضبط التلقائي من تقييمك)\n/reset رجوع للإعدادات الأصلية")
+HELP = ("كل حاجة بالأزرار تحت. الأوامر لو حبيتي:\n/status حالة البوت\n/settings الإعدادات\n/set <اسم> <قيمة> مثال: /set move1m 3\n"
+        "/mode strong (قوية بس) أو /mode all\n/pre تشغيل/إيقاف قائمة المراقبة 🎯\n/pause و /resume\n/test تنبيه تجريبي للتأكد إنو بيوصل\n/stats أداء التنبيهات (والضبط التلقائي من تقييمك)\n/reset رجوع للإعدادات الأصلية")
+BTN = {"📊 الحالة": "/status", "📈 الإحصائيات": "/stats", "⚙️ الإعدادات": "/settings", "🧪 تجربة": "/test",
+       "⏸ إيقاف": "/pause", "▶️ تشغيل": "/resume", "🎯 المراقبة": "/pre", "🔥 الوضع": "/mode", "❓ الأوامر": "/help"}
+def reply(text): send(text, menu=True)
 def top_mover():
     now = time.time(); best = None
     for sym, h in hist.items():
@@ -404,32 +601,37 @@ def handle(msg):
     if not S["chat_id"] and txt.startswith("/start"):
         S["chat_id"] = cid; save()
     if cid != str(S["chat_id"]): return          # owner only
+    txt = BTN.get(txt, txt)                      # keyboard buttons map to commands
     c = S["cfg"]; parts = txt.split(); cmd = parts[0].split("@")[0].lower() if parts else ""
-    if cmd in ("/start", "/help"): send("أهلاً. البوت شغال ويراقب Binance، تنبيهات بس بدون تداول.\n" + HELP)
+    if cmd in ("/start", "/help"): reply("أهلاً. البوت شغال ويراقب Binance، تنبيهات بس بدون تداول.\n" + HELP)
     elif cmd == "/status":
         up = int((time.time() - health["started"]) / 60)
-        send(f"{'⏸ موقوف' if c['paused'] else '▶️ شغال'} | عملات تحت المراقبة: {len(symbols_known)} | مدة التشغيل: {up} دقيقة\nآخر اتصال ناجح: {int(time.time()-health['last_ok']) if health['last_ok'] else '-'} ثانية\nتنبيهات وصلت فعلاً: {len(S['alerts'])} | رسائل فشلت: {health['failed']} | سعر: +{c['pump_pct']}% خلال {c['pump_wins']} دقيقة | حجم +{c['vol_surge_pct']:.0f}% | ${c['min_1m_usd']:,.0f}/د | خطوة {c['pump_step']}% | حد السيولة ${c['min_qvol']:,.0f}\nأكبر حركة 5د حالياً: {top_mover()}" + (f"\nآخر خطأ: {health['last_error']}" if health['last_error'] else ""))
+        reply(f"{'⏸ موقوف' if c['paused'] else '▶️ شغال'} | عملات تحت المراقبة: {len(symbols_known)} | مدة التشغيل: {up} دقيقة\nآخر اتصال ناجح: {int(time.time()-health['last_ok']) if health['last_ok'] else '-'} ثانية\nتنبيهات وصلت فعلاً: {len(S['alerts'])} | رسائل فشلت: {health['failed']} | سعر: +{c['pump_pct']}% خلال {c['pump_wins']} دقيقة | حجم +{c['vol_surge_pct']:.0f}% | ${c['min_1m_usd']:,.0f}/د | خطوة {c['pump_step']}% | حد السيولة ${c['min_qvol']:,.0f}\n🎯 قائمة المراقبة: {'شغالة' if c['pre_on'] else 'موقوفة'} (حد الاحتمال {c['pre_min_p']}) | ⚠️ تحذير RSI عند {c['rsi_warn']:.0f}\nأكبر حركة 5د حالياً: {top_mover()}" + (f"\nآخر خطأ: {health['last_error']}" if health['last_error'] else ""))
     elif cmd == "/test":
         ok = send("🧪 تنبيه تجريبي: BTC/USDT\n🔥 قوية: حجم: 5x المعتاد، اختراق\nلو وصلتك الرسالة دي والأزرار، التنبيهات بتشتغل.", [{"text": "👍 مفيد", "callback_data": "fb:test:up"}, {"text": "👎 مش مفيد", "callback_data": "fb:test:down"}])
         if not ok: print("test failed")
-    elif cmd == "/settings": send("\n".join(f"{k} = {v}" for k, v in c.items()))
-    elif cmd == "/pause": c["paused"] = True; save(); send("تم الإيقاف المؤقت.")
-    elif cmd == "/resume": c["paused"] = False; save(); send("رجع يشتغل.")
-    elif cmd == "/mode" and len(parts) > 1 and parts[1] in ("strong", "all"):
-        c["min_score"] = 3 if parts[1] == "strong" else 1; last_alert.clear(); pump_anchor.clear(); save(); send("تمام: " + ("القوية بس" if parts[1] == "strong" else "كل التنبيهات"))
-    elif cmd == "/reset": S["cfg"] = dict(DEFAULTS); last_alert.clear(); save(); send("رجعت الإعدادات الأصلية.")
+    elif cmd == "/settings": reply("\n".join(f"{k} = {v}" for k, v in c.items()))
+    elif cmd == "/pause": c["paused"] = True; save(); reply("تم الإيقاف المؤقت.")
+    elif cmd == "/resume": c["paused"] = False; save(); reply("رجع يشتغل.")
+    elif cmd == "/pre": c["pre_on"] = not c["pre_on"]; save(); reply("🎯 قائمة المراقبة: " + ("شغالة" if c["pre_on"] else "موقوفة"))
+    elif cmd == "/mode":
+        target = parts[1] if len(parts) > 1 and parts[1] in ("strong", "all") else ("all" if c["min_score"] == 3 else "strong")
+        c["min_score"] = 3 if target == "strong" else 1; last_alert.clear(); pump_anchor.clear(); save(); reply("تمام: " + ("القوية بس" if target == "strong" else "كل التنبيهات"))
+    elif cmd == "/reset": S["cfg"] = dict(DEFAULTS); last_alert.clear(); save(); reply("رجعت الإعدادات الأصلية.")
     elif cmd == "/set" and len(parts) == 3 and parts[1] in DEFAULTS:
         try:
             v = type(DEFAULTS[parts[1]])(parts[2] if not isinstance(DEFAULTS[parts[1]], bool) else parts[2].lower() in ("1", "true", "yes"))
-            c[parts[1]] = v; last_alert.clear(); pump_anchor.clear(); save(); send(f"{parts[1]} = {v}")
-        except Exception: send("قيمة غير صحيحة.")
+            c[parts[1]] = v; last_alert.clear(); pump_anchor.clear(); save(); reply(f"{parts[1]} = {v}")
+        except Exception: reply("قيمة غير صحيحة.")
     elif cmd == "/stats":
         al = S["alerts"]; ok1 = [a for a in al if a["r1h"]]; fb = [a for a in al if a["fb"]]
         lines = [f"تنبيهات: {len(al)} | اتتابعت بعد ساعة: {len(ok1)} | صح: {sum(a['r1h']['ok'] for a in ok1)}",
                  f"تقييمك: 👍 {sum(a['fb']=='up' for a in fb)}  👎 {sum(a['fb']=='down' for a in fb)}"]
         for k, e in S["stats"].get("types", {}).items(): lines.append(f"{k}: {e['ok']}/{e['n']} صح بعد ساعة")
-        send("\n".join(lines))
-    else: send(HELP)
+        pr = [a for a in al if a["kinds"] == ["pre"] and a.get("r2h")]
+        if pr: lines.append(f"🎯 المراقبة: {len(pr)} اتتابعت ساعتين | وصلت +5%: {sum(a['r2h']['max']>=5 for a in pr)} | +10%: {sum(a['r2h']['max']>=10 for a in pr)}")
+        reply("\n".join(lines))
+    else: reply(HELP)
 
 KIND2KEY = {"حركة 1د": "move1m", "حركة 5د": "move5m", "حركة ساعة": "move1h", "حجم": "volx"}
 def autotune(kinds):
@@ -497,7 +699,7 @@ def cycle():
             for t in health["t24"]: qvol[t["symbol"]] = float(t["quoteVolume"])
         if not health.get("seeded") and qvol:
             health["seeded"] = True; seed_hist()
-        pump_scan()
+        pump_scan(); pre_scan()
         if c["legacy_signals"]:
             tk = [{"symbol": s, "lastPrice": h[-1][1], "quoteVolume": qvol.get(s, 0)} for s, h in hist.items() if h]
             quick = quick_scan(tk)
@@ -529,7 +731,14 @@ def main():
         print("alerts:", len(out)); return
     if a.test_thresholds: S["cfg"].update(pump_pct=0.3, pump_step=0.2, vol_surge_pct=20, min_1m_usd=1000, min_qvol=1_000_000, legacy_signals=True, move1m=0.15, move5m=0.3, move1h=0.5, volx=1.5, min_score=1, cooldown_min=1, deep_every=60, deep_top=40)
     if not DRY and not TOKEN: sys.exit("Set TELEGRAM_BOT_TOKEN (or use --dry-run)")
-    if not DRY: threading.Thread(target=poll_telegram, daemon=True).start()
+    if not DRY:
+        threading.Thread(target=poll_telegram, daemon=True).start()
+        try:
+            tg("setMyCommands", commands=[{"command": "status", "description": "حالة البوت"}, {"command": "stats", "description": "أداء التنبيهات"},
+                                          {"command": "test", "description": "تنبيه تجريبي"}, {"command": "pause", "description": "إيقاف مؤقت"},
+                                          {"command": "resume", "description": "تشغيل"}, {"command": "pre", "description": "تبديل قائمة المراقبة 🎯"},
+                                          {"command": "mode", "description": "تبديل الوضع"}, {"command": "settings", "description": "الإعدادات"}])
+        except Exception as e: print("setMyCommands fail", e)
     check_listings(); send("✅ البوت اشتغل ويراقب Binance. اكتبي /help للأوامر.") if S["chat_id"] or DRY else print("Waiting for /start in Telegram...")
     t0 = time.time()
     while True:
