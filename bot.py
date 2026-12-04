@@ -21,6 +21,8 @@ DEFAULTS = {
     "rsi_warn": 80.0,            # 🚀 alerts: warn when 1m RSI is at/above this (0 = off). Does not change the trigger.
     "pre_on": True, "pre_min_p": 0.14, "pre_every": 120, "pre_top": 150, "pre_cooldown_min": 180, "pre_max_per_hour": 4, "pre_futures": True,
     "pump_max_per_min": 2, "pump_down": False, "legacy_signals": False,
+    "min_strength": 5,      # only alerts with ⭐ strength >= this are sent (1-10, both 🚀 and 🎯)
+    "pre_override": False,  # 🎯 button opt-in: show 🎯 alerts even below min_strength (their max is ~2/10)
     "cooldown_min": 60,     # same coin no more than once per this many minutes
     "min_score": 2,         # 1 weak, 2 medium, 3 strong. mode "strong" = 3
     "btc_drop": 3.0,        # BTC 1h drop % that triggers a market warning
@@ -283,6 +285,7 @@ def emit_pump(sym, kind, info):
     up = info["dir"] == "up"; aid = f"{int(now)}{sym}"
     if kind == "first":
         info["strength"] = pump_strength(info)
+        if info["strength"] < c["min_strength"]: return False
         body = f"{info['move']:+.1f}% في {info['win']}د (من {fmt_price(info['ref'])}) | حجم +{info['surge_pct']:.0f}% | {fmt_usd(info['usd'])}/د"
         extra = ("\n✓ " + " | ".join(info["confirm"])) if info.get("confirm") else ""
         if info.get("warn"): extra += "\n⚠️ " + info["warn"]
@@ -497,6 +500,7 @@ def emit_pre(sym, p, flags, price, detail):
     if not DRY and TOKEN and not S["chat_id"]: return False
     n, p3 = next((n, p3) for u, n, p3, *_ in PRE_BANDS if p < u) if p < PRE_BANDS[-1][0] else (PRE_BANDS[-1][1], PRE_BANDS[-1][2])
     strength = max(1, round(p3 / 10))
+    if strength < c["min_strength"] and not c["pre_override"]: return False
     extras = live_extras(sym, price)
     names = [PRE_NAMES[k2] + (f" {detail['buy']*100:.0f}%" if k2 == "buy_flow" else f" {detail['vs_btc']:+.1f}%" if k2 == "vs_btc" else "") for k2, v in flags.items() if v]
     names += [PRE_NAMES[k2] for k2 in ("book", "oi", "funding") if extras.get(k2)]
@@ -583,7 +587,7 @@ def follow_up():
 
 # ---------- commands ----------
 HELP = ("كل حاجة بالأزرار تحت. الأوامر لو حبيتي:\n/status حالة البوت\n/settings الإعدادات\n/set <اسم> <قيمة> مثال: /set move1m 3\n"
-        "/mode strong (قوية بس) أو /mode all\n/pre تشغيل/إيقاف قائمة المراقبة 🎯\n/pause و /resume\n/test تنبيه تجريبي للتأكد إنو بيوصل\n/stats أداء التنبيهات (والضبط التلقائي من تقييمك)\n/reset رجوع للإعدادات الأصلية")
+        "/mode strong (قوية بس) أو /mode all\n/set min_strength 5 أقل قوة تنبيه توصلك (من 10)\n/pre تشغيل/إيقاف قائمة المراقبة 🎯 (بتتجاوز حد القوة)\n/pause و /resume\n/test تنبيه تجريبي للتأكد إنو بيوصل\n/stats أداء التنبيهات (والضبط التلقائي من تقييمك)\n/reset رجوع للإعدادات الأصلية")
 BTN = {"📊 الحالة": "/status", "📈 الإحصائيات": "/stats", "⚙️ الإعدادات": "/settings", "🧪 تجربة": "/test",
        "⏸ إيقاف": "/pause", "▶️ تشغيل": "/resume", "🎯 المراقبة": "/pre", "🔥 الوضع": "/mode", "❓ الأوامر": "/help"}
 def reply(text): send(text, menu=True)
@@ -606,14 +610,17 @@ def handle(msg):
     if cmd in ("/start", "/help"): reply("أهلاً. البوت شغال ويراقب Binance، تنبيهات بس بدون تداول.\n" + HELP)
     elif cmd == "/status":
         up = int((time.time() - health["started"]) / 60)
-        reply(f"{'⏸ موقوف' if c['paused'] else '▶️ شغال'} | عملات تحت المراقبة: {len(symbols_known)} | مدة التشغيل: {up} دقيقة\nآخر اتصال ناجح: {int(time.time()-health['last_ok']) if health['last_ok'] else '-'} ثانية\nتنبيهات وصلت فعلاً: {len(S['alerts'])} | رسائل فشلت: {health['failed']} | سعر: +{c['pump_pct']}% خلال {c['pump_wins']} دقيقة | حجم +{c['vol_surge_pct']:.0f}% | ${c['min_1m_usd']:,.0f}/د | خطوة {c['pump_step']}% | حد السيولة ${c['min_qvol']:,.0f}\n🎯 قائمة المراقبة: {'شغالة' if c['pre_on'] else 'موقوفة'} (حد الاحتمال {c['pre_min_p']}) | ⚠️ تحذير RSI عند {c['rsi_warn']:.0f}\nأكبر حركة 5د حالياً: {top_mover()}" + (f"\nآخر خطأ: {health['last_error']}" if health['last_error'] else ""))
+        reply(f"{'⏸ موقوف' if c['paused'] else '▶️ شغال'} | عملات تحت المراقبة: {len(symbols_known)} | مدة التشغيل: {up} دقيقة\nآخر اتصال ناجح: {int(time.time()-health['last_ok']) if health['last_ok'] else '-'} ثانية\nتنبيهات وصلت فعلاً: {len(S['alerts'])} | رسائل فشلت: {health['failed']} | سعر: +{c['pump_pct']}% خلال {c['pump_wins']} دقيقة | حجم +{c['vol_surge_pct']:.0f}% | ${c['min_1m_usd']:,.0f}/د | خطوة {c['pump_step']}% | حد السيولة ${c['min_qvol']:,.0f}\n🎯 قائمة المراقبة: {'شغالة' if c['pre_on'] else 'موقوفة'}{' (تتجاوز حد القوة)' if c['pre_override'] else ''} (حد الاحتمال {c['pre_min_p']}) | ⚠️ تحذير RSI عند {c['rsi_warn']:.0f} | أقل قوة للتنبيه: {c['min_strength']}/10\nأكبر حركة 5د حالياً: {top_mover()}" + (f"\nآخر خطأ: {health['last_error']}" if health['last_error'] else ""))
     elif cmd == "/test":
         ok = send("🧪 تنبيه تجريبي: BTC/USDT\n🔥 قوية: حجم: 5x المعتاد، اختراق\nلو وصلتك الرسالة دي والأزرار، التنبيهات بتشتغل.", [{"text": "👍 مفيد", "callback_data": "fb:test:up"}, {"text": "👎 مش مفيد", "callback_data": "fb:test:down"}])
         if not ok: print("test failed")
     elif cmd == "/settings": reply("\n".join(f"{k} = {v}" for k, v in c.items()))
     elif cmd == "/pause": c["paused"] = True; save(); reply("تم الإيقاف المؤقت.")
     elif cmd == "/resume": c["paused"] = False; save(); reply("رجع يشتغل.")
-    elif cmd == "/pre": c["pre_on"] = not c["pre_on"]; save(); reply("🎯 قائمة المراقبة: " + ("شغالة" if c["pre_on"] else "موقوفة"))
+    elif cmd == "/pre":
+        if c["pre_on"] and c["pre_override"]: c["pre_on"] = False; c["pre_override"] = False
+        else: c["pre_on"] = True; c["pre_override"] = True
+        save(); reply("🎯 قائمة المراقبة: " + ("شغالة (بتظهر حتى لو قوتها أقل من الحد)" if c["pre_on"] else "موقوفة"))
     elif cmd == "/mode":
         target = parts[1] if len(parts) > 1 and parts[1] in ("strong", "all") else ("all" if c["min_score"] == 3 else "strong")
         c["min_score"] = 3 if target == "strong" else 1; last_alert.clear(); pump_anchor.clear(); save(); reply("تمام: " + ("القوية بس" if target == "strong" else "كل التنبيهات"))
