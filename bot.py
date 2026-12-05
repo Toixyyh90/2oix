@@ -19,6 +19,8 @@ DEFAULTS = {
     "pump_step": 3.0,             # after the first alert: another alert only on a NEW HIGH at least this % above the last alert
     "pump_reset_min": 120,        # minutes without alerts before the coin can start a fresh "first" alert
     "rsi_warn": 80.0,            # 🚀 alerts: warn when 1m RSI is at/above this (0 = off). Does not change the trigger.
+    "explosive_h1": 7.0,    # 🔥 explosive-profile marker: 1h move >= this AND RSI >= explosive_rsi.
+    "explosive_rsi": 75.0,  # On 165 real first-alerts: matched 34, 12 reached +20% (35% vs 15% base, recall 48%).
     "pre_on": True, "pre_min_p": 0.14, "pre_every": 120, "pre_top": 150, "pre_cooldown_min": 180, "pre_max_per_hour": 4, "pre_futures": True,
     "pump_max_per_min": 2, "pump_down": False, "legacy_signals": False,
     "min_strength": 5,      # strict: no alert of any type with ⭐ strength below this is sent (1-10, both 🚀 and 🎯)
@@ -52,6 +54,14 @@ LOCK = threading.Lock()
 S = {"cfg": dict(DEFAULTS), "chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""), "alerts": [], "stats": {}, "offset": 0}
 DRY = False
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+MV2_WEBHOOK = os.environ.get("MV2_WEBHOOK", "")   # optional: MV2 paper trader URL (https://.../alert/<secret>)
+def mv2_notify(payload):
+    """Fire-and-forget: send the alert to MV2 (paper trader). Never blocks or breaks alerting."""
+    if not MV2_WEBHOOK: return
+    def _w():
+        try: requests.post(MV2_WEBHOOK, json=payload, timeout=8)
+        except Exception as e: health["last_error"] = f"mv2 webhook: {e!r}"
+    threading.Thread(target=_w, daemon=True).start()
 hist = {}            # symbol -> deque[(ts, price)]
 last_alert = {}      # symbol -> ts
 symbols_known = set()
@@ -288,6 +298,9 @@ def emit_pump(sym, kind, info):
         body = f"{info['move']:+.1f}% في {info['win']}د (من {fmt_price(info['ref'])}) | حجم +{info['surge_pct']:.0f}% | {fmt_usd(info['usd'])}/د"
         extra = ("\n✓ " + " | ".join(info["confirm"])) if info.get("confirm") else ""
         if info.get("warn"): extra += "\n⚠️ " + info["warn"]
+        if up and (info.get("h1") or 0) >= c.get("explosive_h1", 7.0) and (info.get("rsi") or 0) >= c.get("explosive_rsi", 75.0):
+            info["explosive"] = True
+            extra += "\n🔥 ملف انفجاري: الحالات المشابهة (حركة ساعة قوية + RSI عالي) وصلت +20% في ~35% من المرات تاريخيا، يعني ~2.3x المعدل — مش ضمان"
         extra += f"\n⭐ قوة {info['strength']}/10 | " + (pump_hist_line(info["prob"]) if up else "الإحصائية محسوبة من تنبيهات الصعود")
     else:
         st_ = pump_anchor[sym].get("strength"); pr_ = pump_anchor[sym].get("prob")
@@ -301,6 +314,11 @@ def emit_pump(sym, kind, info):
         else: pump_anchor[sym]["price"] = info["price"]; pump_anchor[sym]["ts"] = now
         S["alerts"].append({"id": aid, "sym": sym, "dir": info["dir"], "price": info["price"], "ts": now, "score": 3, "kinds": ["pump"],
                             "fb": None, "r1h": None, "r24h": None, "msg": kind == "first", "strength": info["strength"], "prob": info.get("prob")})
+        if kind == "first":
+            mv2_notify({"type": "pump_first", "sym": sym, "dir": info["dir"], "price": info["price"], "ts": now,
+                        "move": info["move"], "win": info["win"], "surge_pct": info["surge_pct"], "usd": info["usd"],
+                        "strength": info["strength"], "prob": info.get("prob"), "rsi": info.get("rsi"), "warn": info.get("warn"),
+                        "explosive": bool(info.get("explosive"))})
         save(); return True
     return False
 
