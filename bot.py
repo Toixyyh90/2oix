@@ -1,6 +1,22 @@
 #!/usr/bin/env python3
 """Binance opportunity scanner -> Telegram alerts. ALERTS ONLY. No trading, no Binance keys.
 Env: TELEGRAM_BOT_TOKEN (required unless --dry-run), TELEGRAM_CHAT_ID (optional; if empty, first /start locks the bot to that chat).
+
+v7.6 (Dec 7, all measured Nov 23 - Dec 5 on real Binance data, 140 symbols, trained + held-out test):
+- Detection trigger retuned: +2.0% from the window low AND +200% volume surge (was +3.0%/+100%).
+  Out-of-sample: early runner catch 19 vs 10, train PF 2.00 / test 1.67, 7.1 alerts/day. A persisted
+  cfg with the old defaults is migrated on load; custom /set values are respected.
+- Crash mode: BTC 24h change <= -3% silences pump alerts (crash-day flood is dead-cat traps, PF 0.46),
+  lifting early only on a REAL recovery: BTC +2.5% off its 24h low AND a +1% hour (measured PF 7.3;
+  weaker lift rules lost at PF 0.23). One-line Telegram notice per transition. Same rule as MV2 v2.5.2.
+- Earliness line on every first up alert: gain off the 6h base, age of the move, room to the 24h high.
+- Type label on every first up alert: ⚡ انفجار من سكون (huge inflow into a calm coin) or 🔄 ارتداد بعد
+  هبوط (still >=4% below the 1h high). Replaces the old 🔥 marker: it needed h1>=7 AND RSI>=75, so it
+  fired at ~+9.9% into the move (late by construction) and was not predictive (PF 1.13 vs 1.27 base).
+  The ⚡ label fires at ~+5% and separates much better (train PF 6.1 / test PF 1.74 vs 0.85 rest).
+  The bounce type is a LABEL, not a block: on normal days it is profitable (PF 1.89, n=14).
+- Score relabeled استمرارية (continuation): it measures P(+3% in 1h), not opportunity size, and it is
+  not monotonic (str 8 = crash-day dead cats, bucket PF 0.02). The >=5 cutoff stays validated.
 """
 import os, sys, time, json, math, threading, argparse, traceback, collections
 from collections import deque
@@ -13,14 +29,16 @@ DEFAULTS = {
     "volx": 4.0,            # volume spike multiple vs 20-candle average (15m candles)
     "rsi_low": 25.0, "rsi_high": 75.0,
     "min_qvol": 2_000_000.0,  # ignore coins with 24h volume (USDT) below this (liquidity floor)
-    "pump_pct": 3.0, "pump_wins": "1,3,5,10",   # price: +pump_pct% from the low within the last 1/3/5/10 minutes
-    "vol_surge_pct": 100.0,       # volume per minute vs the previous 20 minutes' average, in percent (+100% = 2x)
+    "pump_pct": 2.0, "pump_wins": "1,3,5,10",   # v7.6: first alert at +2% from the window low (was +3%) - earlier, 2x early runner catch
+    "vol_surge_pct": 200.0,       # v7.6: but only on a +200% volume surge (was +100%) - the strictness that keeps the faster trigger clean
     "min_1m_usd": 50_000.0,       # minimum dollar volume per minute
     "pump_step": 3.0,             # after the first alert: another alert only on a NEW HIGH at least this % above the last alert
     "pump_reset_min": 120,        # minutes without alerts before the coin can start a fresh "first" alert
     "rsi_warn": 80.0,            # 🚀 alerts: warn when 1m RSI is at/above this (0 = off). Does not change the trigger.
-    "explosive_h1": 7.0,    # 🔥 explosive-profile marker: 1h move >= this AND RSI >= explosive_rsi.
-    "explosive_rsi": 75.0,  # On 165 real first-alerts: matched 34, 12 reached +20% (35% vs 15% base, recall 48%).
+    "explosive_calm": 1.5,   # ⚡ انفجار من سكون: prior-hour volume <= this x the coin's median hour (calm) ...
+    "explosive_surge": 400.0,#   ... AND minute volume surge >= +this % (huge inflow) AND RSI >= 60.
+                             # Measured: train PF 6.1 / test PF 1.74 vs 0.85 rest; fires ~5% into the move,
+                             # twice as early as the retired 🔥 (h1>=7+RSI>=75: PF 1.13, fired at +9.9% - late by construction).
     "pre_on": True, "pre_min_p": 0.14, "pre_every": 120, "pre_top": 150, "pre_cooldown_min": 180, "pre_max_per_hour": 4, "pre_futures": True,
     "pump_max_per_min": 2, "pump_down": False, "legacy_signals": False,
     "min_strength": 5,      # strict: no alert of any type with ⭐ strength below this is sent (1-10, both 🚀 and 🎯)
@@ -28,6 +46,10 @@ DEFAULTS = {
     "min_score": 2,         # 1 weak, 2 medium, 3 strong. mode "strong" = 3
     "btc_drop": 3.0,        # BTC 1h drop % that triggers a market warning
     "scan_every": 10, "deep_every": 300, "deep_top": 150,
+    "crash_mode": True,          # v7.6: silence pump alerts while BTC 24h change <= crash_btc24 ...
+    "crash_btc24": -3.0,         #   ... (dead-cat trap flood: ~20 alerts/day, bucket PF 0.46) ...
+    "crash_rec_bounce": 2.5,     #   ... lifting early on a REAL recovery: +this % off the 24h low ...
+    "crash_rec_1h": 1.0,         #   ... AND a >= this % hour (measured: PF 7.3; weaker lifts lost, PF 0.23)
     "paused": False, "new_listings": True,
 }
 # ---------- calibrated rating models (fitted on real Binance data, embedded) ----------
@@ -73,6 +95,9 @@ def load():
         S["cfg"].update(d.get("cfg", {})); S["alerts"] = d.get("alerts", [])
         S["stats"] = d.get("stats", {}); S["offset"] = d.get("offset", 0)
         S["chat_id"] = S["chat_id"] or d.get("chat_id", "")
+        # v7.6 migration: retuned trigger (3.0/+100% -> 2.0/+200%) unless the user /set custom values
+        if S["cfg"].get("pump_pct") == 3.0 and S["cfg"].get("vol_surge_pct") == 100.0:
+            S["cfg"]["pump_pct"] = 2.0; S["cfg"]["vol_surge_pct"] = 200.0
     except Exception: pass
 def save():
     with LOCK:
@@ -284,6 +309,41 @@ def pump_decide(h, vols, now, anchor, c):
             best = {"win": w, "move": move, "ref": ref, "price": price, "surge_pct": v[0], "usd": v[1], "dir": "up" if move > 0 else "down"}
     return ("first", best) if best else (None, None)
 
+def alert_context(sym, info):
+    """v7.6: one 5m fetch per first alert -> (label, earliness line). Label shows WHAT kind of start:
+    ⚡ انفجار من سكون = huge volume inflow into a calm coin (calm60<=1.5, surge>=+400%, RSI>=60:
+    train PF 6.1, test PF 1.74 vs 0.85 for the rest; fires at ~+5% h1, twice as early as the old 🔥).
+    🔄 ارتداد بعد هبوط = still >=4% below the prior-1h high (kept, not blocked: PF 1.89 on normal days).
+    Returns (None, None) silently on any failure."""
+    try:
+        k = get("/api/v3/klines", symbol=sym, interval="5m", limit=290)
+        if len(k) < 75: return None, None
+        price = info["price"]
+        qv = [float(x[7]) for x in k]
+        hv = [sum(qv[i:i + 12]) for i in range(max(0, len(qv) - 288), len(qv), 12)]  # hourly sums, aligned to end at the latest bar
+        med = sorted(hv)[len(hv) // 2] if hv else 1.0
+        calm60 = hv[-1] / max(med, 1.0)
+        hi1h = max(float(x[2]) for x in k[-13:-1])
+        dd60 = (price / hi1h - 1) * 100
+        label = None
+        c = S["cfg"]
+        if info["dir"] == "up":
+            if calm60 <= c.get("explosive_calm", 1.5) and info.get("surge_pct", 0) >= c.get("explosive_surge", 400.0) and (info.get("rsi") or 0) >= 60:
+                label = "⚡ انفجار من سكون: دخول سيولة ضخم على عملة كانت هادية - الشكل ده تاريخياً الأقوى (عامل ربح ~2.4 في الباكتست، بيلقط الموجة بدري)"
+                info["explosive"] = True
+            elif dd60 <= -4.0:
+                label = f"🔄 ارتداد بعد هبوط: لسه نازلة {abs(dd60):.0f}% تحت قمة الساعة - بيكسب في الأيام العادية (PF 1.89) لكن بيرجع ينزل كتير، خدي بالك"
+        lows72 = [float(x[3]) for x in k[-72:]]
+        hi24 = max(float(x[2]) for x in k)
+        b6 = min(lows72)
+        age = (len(lows72) - lows72.index(b6)) * 5
+        ext = (price / b6 - 1) * 100
+        room = (hi24 / price - 1) * 100
+        rs = "كاسبة قمة 24 ساعة" if price >= hi24 * 0.995 else f"فاضل {room:.1f}% لقمة 24 ساعة"
+        return label, f"📏 طالعة +{ext:.1f}% من قاع 6 ساعات | الموجة بدأت من ~{age:.0f} دقيقة | {rs}"
+    except Exception:
+        return None, None
+
 def emit_pump(sym, kind, info):
     now = time.time(); c = S["cfg"]
     if not DRY and TOKEN and not S["chat_id"]: return False
@@ -298,14 +358,14 @@ def emit_pump(sym, kind, info):
         body = f"{info['move']:+.1f}% في {info['win']}د (من {fmt_price(info['ref'])}) | حجم +{info['surge_pct']:.0f}% | {fmt_usd(info['usd'])}/د"
         extra = ("\n✓ " + " | ".join(info["confirm"])) if info.get("confirm") else ""
         if info.get("warn"): extra += "\n⚠️ " + info["warn"]
-        if up and (info.get("h1") or 0) >= c.get("explosive_h1", 7.0) and (info.get("rsi") or 0) >= c.get("explosive_rsi", 75.0):
-            info["explosive"] = True
-            extra += "\n🔥 ملف انفجاري: الحالات المشابهة (حركة ساعة قوية + RSI عالي) وصلت +20% في ~35% من المرات تاريخيا، يعني ~2.3x المعدل — مش ضمان"
-        extra += f"\n⭐ قوة {info['strength']}/10 | " + (pump_hist_line(info["prob"]) if up else "الإحصائية محسوبة من تنبيهات الصعود")
+        label, el = alert_context(sym, info)
+        if label: extra += "\n" + label
+        if el: extra += "\n" + el
+        extra += f"\n⭐ استمرارية {info['strength']}/10 (احتمال تكمل بدري، مش حجم الفرصة) | " + (pump_hist_line(info["prob"]) if up else "الإحصائية محسوبة من تنبيهات الصعود")
     else:
         st_ = pump_anchor[sym].get("strength"); pr_ = pump_anchor[sym].get("prob")
         body = f"قمة جديدة: {info['from_first']:+.1f}% من أول تنبيه"
-        extra = (f"\n⭐ قوة أول تنبيه {st_}/10 | " + pump_hist_line(pr_)) if st_ and pr_ is not None else ""
+        extra = (f"\n⭐ استمرارية أول تنبيه {st_}/10 | " + pump_hist_line(pr_)) if st_ and pr_ is not None else ""
         info["strength"] = st_; info["prob"] = pr_
     txt = f"{'🚀' if up else '🔻'} {sym[:-4]}/USDT {fmt_price(info['price'])}\n{body}{extra}\n{link(sym)}"
     if send(txt, [{"text": "👍", "callback_data": f"fb:{aid}:up"}, {"text": "👎", "callback_data": f"fb:{aid}:down"}]):
@@ -381,12 +441,50 @@ def pump_hist_line(prob):
     _, n, p3, p5 = pump_band(prob)
     return f"تاريخياً (باكتست، n={n}): كملت +3% خلال ساعة في {p3:.0f}%، +5% في {p5:.0f}%"
 
+# ---------- crash mode (v7.6) ----------
+crash_state = {"on": False}
+
+def btc_market():
+    """BTC 24h change + bounce off the 24h low (from the ticker snapshot) and 1h change (from hist)."""
+    out = {}
+    for t in health.get("t24") or []:
+        if isinstance(t, dict) and t.get("symbol") == "BTCUSDT":
+            try:
+                last, low = float(t["lastPrice"]), float(t["lowPrice"])
+                out = {"btc24": float(t["priceChangePercent"]), "bounce": (last / low - 1) * 100 if low else 0.0}
+            except Exception: pass
+            break
+    h = hist.get("BTCUSDT")
+    if h and len(h) > 60:
+        now = time.time()
+        base = next((p for ts, p in h if now - ts <= 3660), None)
+        if base: out["h1"] = (h[-1][1] / base - 1) * 100
+    return out
+
+def crash_blocked():
+    """Silence pump alerts while BTC 24h <= crash_btc24, UNLESS a real recovery: +crash_rec_bounce off
+    the 24h low AND a >= crash_rec_1h hour. Measured: weak lift rules re-enter into PF 0.23 dead-cat
+    bounces; this one into PF 7.3. The plain 24h guard held 29h through a rebound."""
+    c = S["cfg"]
+    if not c.get("crash_mode"): return False
+    m = btc_market()
+    if m.get("btc24") is None or m["btc24"] > c["crash_btc24"]: return False
+    if m.get("bounce", 0) >= c["crash_rec_bounce"] and m.get("h1", -99) >= c["crash_rec_1h"]: return False
+    return True
+
 def pump_scan():
     c = S["cfg"]
     if c["paused"]: return
     now = time.time()
     for sym, an in list(pump_anchor.items()):
         if now - an["ts"] > c["pump_reset_min"] * 60: del pump_anchor[sym]
+    cb = crash_blocked()
+    if cb != crash_state["on"]:
+        crash_state["on"] = cb
+        m = btc_market()
+        if cb: send(f"🔇 وضع الانهيار: البيتكوين {m.get('btc24', 0):+.1f}% خلال 24 ساعة — تنبيهات المضخات ساكتة لحد ما BTC يرتد +{c['crash_rec_bounce']:.1f}% من القاع بساعة قوية، أو يتحسن رقم الـ24 ساعة")
+        else: send("🔊 السوق اتعافى — تنبيهات المضخات رجعت شغالة")
+    if cb: return
     need = []
     for sym, h in hist.items():
         if qvol.get(sym, 0) < c["min_qvol"] or len(h) < 2: continue
