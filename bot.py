@@ -24,6 +24,18 @@ only for coins whose price window already triggered, capped 40/cycle); restart s
 burst of ~206 requests instead of ~106. Persisted cfg with the old floor migrates on load.
 - Score relabeled استمرارية (continuation): it measures P(+3% in 1h), not opportunity size, and it is
   not monotonic (str 8 = crash-day dead cats, bucket PF 0.02). The >=5 cutoff stays validated.
+
+v7.8 (Dec 7, user instruction after the TSLAB wick): falling-knife guard on up first-alerts, plus
+price-action feature logging on every pump decision for offline learning. Two independent tripwires,
+either one blocks (never blocks 'down' or 'step' alerts; 15-min per-coin cooldown, no anchor set, so a
+genuine recovery can still alert later):
+- RSI(14, 1m) <= knife_rsi at trigger: 7 historical cases, 0 reached +3% within 1h (mean -15%).
+- Still <= knife_dd% under the 60m close high AND recovered <= knife_rec of the dump range (dead
+  bounce, no upside structure): 8 historical cases, 1/8 reached +3% vs 70% base; exit-sim PF 0.52;
+  removing them lifts normal-day PF 1.19 -> 1.28. TSLAB Dec 7: dd -7.8%, rec 0.28 -> blocked.
+Every first-alert decision (sent or blocked) now logs its features (move, surge, usd, rsi, brk, h1,
+dd60, rec, upm) into the alert ledger; blocked alerts are recorded as kinds ["pump-blocked"] with the
+reason and get r1h outcomes from the existing updater -> the learning dataset builds itself.
 """
 import os, sys, time, json, math, threading, argparse, traceback, collections
 from collections import deque
@@ -47,6 +59,9 @@ DEFAULTS = {
     "explosive_surge": 400.0,#   ... AND minute volume surge >= +this % (huge inflow) AND RSI >= 60.
                              # Measured: train PF 6.1 / test PF 1.74 vs 0.85 rest; fires ~5% into the move,
                              # twice as early as the retired 🔥 (h1>=7+RSI>=75: PF 1.13, fired at +9.9% - late by construction).
+    "knife_rsi": 25.0,         # v7.8 knife guard 1: 1m RSI at/below this at trigger = falling knife. 7 cases, 0/7 reached +3% in 1h.
+    "knife_dd": -4.0,          # v7.8 knife guard 2: still this % under the 60m close high ...
+    "knife_rec": 0.40,         #   ... and recovered at most this fraction of the dump range. 8 cases, 1/8 reached +3% (base 70%), exit-sim PF 0.52.
     "pre_on": True, "pre_min_p": 0.14, "pre_every": 120, "pre_top": 150, "pre_cooldown_min": 180, "pre_max_per_hour": 4, "pre_futures": True,
     "pump_max_per_min": 2, "pump_down": False, "legacy_signals": False,
     "min_strength": 5,      # strict: no alert of any type with ⭐ strength below this is sent (1-10, both 🚀 and 🎯)
@@ -278,6 +293,7 @@ def update_hist(prices):
         while h and now - h[0][0] > 3900: h.popleft()
 
 pump_anchor = {}   # sym -> {"price": last alerted price (high-water mark), "first", "ts", "dir"}
+knife_block_until = {}  # v7.8: sym -> epoch; blocked knives cool down 15 min (no per-cycle ledger spam)
 pump_times = {}
 glob_times = deque(maxlen=60)
 qvol = {}          # sym -> 24h quote volume (USDT), refreshed every ~60s
@@ -318,6 +334,31 @@ def pump_decide(h, vols, now, anchor, c):
         if best is None or abs(move) > abs(best["move"]):
             best = {"win": w, "move": move, "ref": ref, "price": price, "surge_pct": v[0], "usd": v[1], "dir": "up" if move > 0 else "down"}
     return ("first", best) if best else (None, None)
+
+def pa_feats(sym, info):
+    """v7.8: price-action shape of an up first-alert from the 1m close history: dd60 = % under the 60m
+    close high, rec = fraction of the 60m range recovered, upm = up-minutes of the last 15. None if thin."""
+    try:
+        h = hist.get(sym)
+        closes = [p for _, p in list(h)[-61:]] if h else []
+        if len(closes) < 31: return None
+        w = closes[-60:]; hi = max(w); lo = min(w); price = info["price"]
+        upm = sum(1 for i in range(max(1, len(closes) - 15), len(closes)) if closes[i] > closes[i - 1])
+        return {"dd60": round((price / hi - 1) * 100, 2), "rec": round((price - lo) / max(hi - lo, 1e-12), 3), "upm": upm}
+    except Exception:
+        return None
+
+def knife_guard(info, c):
+    """v7.8: falling-knife guard for up first-alerts (see header for the measured numbers).
+    Returns the Arabic block reason, or None when the alert is structurally fine."""
+    if info.get("dir") != "up": return None
+    r = info.get("rsi")
+    if r is not None and r <= c["knife_rsi"]:
+        return f"سقوط حر: RSI {r:.0f} - ارتداد من RSI {c['knife_rsi']:.0f} أو أقل تاريخياً 0/7 كمل +3% خلال ساعة"
+    pa = info.get("pa")
+    if pa and pa["dd60"] <= c["knife_dd"] and pa["rec"] <= c["knife_rec"]:
+        return f"ارتداد ميت: لسه {abs(pa['dd60']):.0f}% تحت قمة الساعة ومرجّع {pa['rec'] * 100:.0f}% بس من الهبوط - الشكل ده 1/8 بس كمل +3% تاريخياً"
+    return None
 
 def alert_context(sym, info):
     """v7.6: one 5m fetch per first alert -> (label, earliness line). Label shows WHAT kind of start:
@@ -383,7 +424,10 @@ def emit_pump(sym, kind, info):
         if kind == "first": pump_anchor[sym] = {"price": info["price"], "first": info["price"], "ts": now, "dir": info["dir"], "strength": info["strength"], "prob": info["prob"]}
         else: pump_anchor[sym]["price"] = info["price"]; pump_anchor[sym]["ts"] = now
         S["alerts"].append({"id": aid, "sym": sym, "dir": info["dir"], "price": info["price"], "ts": now, "score": 3, "kinds": ["pump"],
-                            "fb": None, "r1h": None, "r24h": None, "msg": kind == "first", "strength": info["strength"], "prob": info.get("prob")})
+                            "fb": None, "r1h": None, "r24h": None, "msg": kind == "first", "strength": info["strength"], "prob": info.get("prob"),
+                            "pa": info.get("pa"),
+                            "feats": {"move": info.get("move"), "surge_pct": info.get("surge_pct"), "usd": info.get("usd"),
+                                      "rsi": info.get("rsi"), "brk": info.get("brk"), "h1": info.get("h1")} if kind == "first" else None})
         if kind == "first":
             mv2_notify({"type": "pump_first", "sym": sym, "dir": info["dir"], "price": info["price"], "ts": now,
                         "move": info["move"], "win": info["win"], "surge_pct": info["surge_pct"], "usd": info["usd"],
@@ -518,6 +562,18 @@ def pump_scan():
                 cf = confirmations(sym, info, closes, highs)
                 info["confirm"] = cf["lines"]; info["warn"] = cf["warn"]; info["rsi"] = cf["rsi"]; info["brk"] = cf["brk"]; info["h1"] = cf["h1"]
             except Exception: info["confirm"] = []
+            info["pa"] = pa_feats(sym, info)
+            kg = knife_guard(info, c)
+            if kg:
+                if now >= knife_block_until.get(sym, 0):
+                    knife_block_until[sym] = now + 900
+                    S["alerts"].append({"id": f"{int(now)}{sym}", "sym": sym, "dir": "up", "price": info["price"], "ts": now, "score": 0,
+                                        "kinds": ["pump-blocked"], "fb": None, "r1h": None, "r24h": None, "msg": False, "blocked": kg,
+                                        "strength": pump_strength(info), "prob": info.get("prob"), "pa": info.get("pa"),
+                                        "feats": {"move": info["move"], "surge_pct": info["surge_pct"], "usd": info["usd"],
+                                                  "rsi": info.get("rsi"), "brk": info.get("brk"), "h1": info.get("h1")}})
+                    save()
+                continue
             emit_pump(sym, kind, info)
 
 def seed_hist():
