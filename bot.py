@@ -15,6 +15,13 @@ v7.6 (Dec 7, all measured Nov 23 - Dec 5 on real Binance data, 140 symbols, trai
   fired at ~+9.9% into the move (late by construction) and was not predictive (PF 1.13 vs 1.27 base).
   The ⚡ label fires at ~+5% and separates much better (train PF 6.1 / test PF 1.74 vs 0.85 rest).
   The bounce type is a LABEL, not a block: on normal days it is profitable (PF 1.89, n=14).
+
+v7.7 (Dec 7, direct user instruction): liquidity floor min_qvol lowered $2M -> $600k. Scan universe
+grows 106 -> 206 USDT pairs. Measured on the last 24h (v7.6 trigger, minute-close replay): the band
+adds ~6 sent alerts/day on top of ~3 from the $2M+ set, and the band alerts were the stronger ones
+(THE +9% str8, AI +6.9% str7, OSMO +6.3% str7). No steady-state rate-limit effect (klines are fetched
+only for coins whose price window already triggered, capped 40/cycle); restart seeding is a one-time
+burst of ~206 requests instead of ~106. Persisted cfg with the old floor migrates on load.
 - Score relabeled استمرارية (continuation): it measures P(+3% in 1h), not opportunity size, and it is
   not monotonic (str 8 = crash-day dead cats, bucket PF 0.02). The >=5 cutoff stays validated.
 """
@@ -28,7 +35,8 @@ DEFAULTS = {
     "move1m": 2.0, "move5m": 4.0, "move1h": 8.0,   # % price move thresholds
     "volx": 4.0,            # volume spike multiple vs 20-candle average (15m candles)
     "rsi_low": 25.0, "rsi_high": 75.0,
-    "min_qvol": 2_000_000.0,  # ignore coins with 24h volume (USDT) below this (liquidity floor)
+    "min_qvol": 600_000.0,    # v7.7: liquidity floor lowered from $2M (user instruction Dec 7) - first legs start in this band
+                              # (measured on the last 24h: the band adds ~6 sent alerts/day vs ~3 from the $2M+ set)
     "pump_pct": 2.0, "pump_wins": "1,3,5,10",   # v7.6: first alert at +2% from the window low (was +3%) - earlier, 2x early runner catch
     "vol_surge_pct": 200.0,       # v7.6: but only on a +200% volume surge (was +100%) - the strictness that keeps the faster trigger clean
     "min_1m_usd": 50_000.0,       # minimum dollar volume per minute
@@ -98,6 +106,8 @@ def load():
         # v7.6 migration: retuned trigger (3.0/+100% -> 2.0/+200%) unless the user /set custom values
         if S["cfg"].get("pump_pct") == 3.0 and S["cfg"].get("vol_surge_pct") == 100.0:
             S["cfg"]["pump_pct"] = 2.0; S["cfg"]["vol_surge_pct"] = 200.0
+        # v7.7 migration: liquidity floor $2M -> $600k unless the user /set a custom floor
+        if S["cfg"].get("min_qvol") == 2_000_000.0: S["cfg"]["min_qvol"] = 600_000.0
     except Exception: pass
 def save():
     with LOCK:
