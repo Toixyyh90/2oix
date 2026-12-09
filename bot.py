@@ -25,6 +25,31 @@ burst of ~206 requests instead of ~106. Persisted cfg with the old floor migrate
 - Score relabeled استمرارية (continuation): it measures P(+3% in 1h), not opportunity size, and it is
   not monotonic (str 8 = crash-day dead cats, bucket PF 0.02). The >=5 cutoff stays validated.
 
+v8.1 (Dec 9, user approval): NEW RANK for 🚀 first alerts, ordered by how far the coin already moved in the last 15
+minutes ("move-so-far", % above the lowest 1m close of the last 15 minutes). TRIGGER, GUARDS, LIQUIDITY, STEP ALERTS AND
+THE OLD STRENGTH GATE ARE UNCHANGED: the same alerts are sent as in v8.0. What changes: the message shows a new
+⭐ rank 1-10 with its own historical hit rates (the old continuation stars are kept as a small second number).
+Measured on 7+ months of Binance 1m data (replay of this bot's alerts, strength>=5, 7,411 alerts, hit = max high in the
+next 60 min vs the alert price). Hit +10% by rank 2..10 (pooled): 6, 9, 13, 17, 19, 28, 29, 36, 45 %. Ranking power for
++10% (AUC, 0.5 = nothing): new rank 0.67 / 0.70 / 0.64 vs old strength 0.57 / 0.62 / 0.57 on Jun-Aug (fit) / Sep-Dec (test)
+/ Mar-May (exam, one pass). At about the same alert volume (~13 per day) a rank>=6 cutoff hit +10% 24.8 / 24.9 / 26.3 %
+vs old strength>=6 22.0 / 22.0 / 24.7 %. Gain is about +2 to +3 points, not a big jump. Caveats: a big move-so-far also means
+a worse entry price (the 60-min hit rate is measured from the alert price, no spread or fill costs), and the data has no real
+order-book spread. cfg rank_min (default 0 = off) optionally hides alerts below that rank; /set rank_min 6 to try it.
+The webhook payload to MV2/MV3 keeps the OLD strength and adds "rank" and "move15" keys; nothing there changes.
+
+v8.0 (Dec 9, user approval): falling-now guard. Up first-alerts are skipped (logged as pump-blocked, 15-min
+per-coin cooldown like the knife guard) when price is down more than cfg fall1h (-2.0%) vs 1 hour ago.
+Pump-then-pullback alerts (e.g. +30% in 24h then a pullback that re-ignites) are NOT touched: that bucket was
+the best in the data (31 alerts, 71% winners, avg +1.45%). Study (507 alerts, Nov 25-Dec 7): rule cuts 88
+alerts (17%), cut set averages -2.6% per trade, loses only 1 winner >+5%, same sign in train and test.
+Caveat: value is concentrated in the falling-market week; selection check, not independent validation.
+/set-style change: cfg fall1h, 0 turns it off.
+
+v7.9 (Dec 8): webhook fan-out. MV2_WEBHOOK now takes comma-separated URLs so the same alert reaches
+MV2 and MV3 at once (e.g. https://mv2.../alert/aaa,https://mv3.../alert/bbb). No behavior change with a
+single URL.
+
 v7.8 (Dec 7, user instruction after the TSLAB wick): falling-knife guard on up first-alerts, plus
 price-action feature logging on every pump decision for offline learning. Two independent tripwires,
 either one blocks (never blocks 'down' or 'step' alerts; 15-min per-coin cooldown, no anchor set, so a
@@ -61,6 +86,9 @@ DEFAULTS = {
                              # twice as early as the retired 🔥 (h1>=7+RSI>=75: PF 1.13, fired at +9.9% - late by construction).
     "knife_rsi": 25.0,         # v7.8 knife guard 1: 1m RSI at/below this at trigger = falling knife. 7 cases, 0/7 reached +3% in 1h.
     "knife_dd": -4.0,          # v7.8 knife guard 2: still this % under the 60m close high ...
+    "fall1h": -2.0,            # v8.0 falling-now guard: block up first-alerts when the coin is DOWN more than this % vs 1h ago (0 = off).
+                               #   Dec 9 study, 507 alerts: cut set 88 alerts (17%), avg -2.6%/trade, only 1 winner >+5% lost, same sign train+test.
+    "rank_min": 0,             # v8.1: hide 🚀 first alerts with move-so-far rank below this (0 = off, same alerts as v8.0). 6 = about 13 alerts/day.
     "knife_rec": 0.40,         #   ... and recovered at most this fraction of the dump range. 8 cases, 1/8 reached +3% (base 70%), exit-sim PF 0.52.
     "pre_on": True, "pre_min_p": 0.14, "pre_every": 120, "pre_top": 150, "pre_cooldown_min": 180, "pre_max_per_hour": 4, "pre_futures": True,
     "pump_max_per_min": 2, "pump_down": False, "legacy_signals": False,
@@ -99,14 +127,15 @@ LOCK = threading.Lock()
 S = {"cfg": dict(DEFAULTS), "chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""), "alerts": [], "stats": {}, "offset": 0}
 DRY = False
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-MV2_WEBHOOK = os.environ.get("MV2_WEBHOOK", "")   # optional: MV2 paper trader URL (https://.../alert/<secret>)
+MV2_WEBHOOKS = [u.strip() for u in os.environ.get("MV2_WEBHOOK", "").split(",") if u.strip()]   # optional: MV2/MV3 trader URLs (https://.../alert/<secret>); comma-separated to fan out
 def mv2_notify(payload):
-    """Fire-and-forget: send the alert to MV2 (paper trader). Never blocks or breaks alerting."""
-    if not MV2_WEBHOOK: return
-    def _w():
-        try: requests.post(MV2_WEBHOOK, json=payload, timeout=8)
-        except Exception as e: health["last_error"] = f"mv2 webhook: {e!r}"
-    threading.Thread(target=_w, daemon=True).start()
+    """Fire-and-forget: send the alert to every configured trader (MV2, MV3). Never blocks or breaks alerting."""
+    if not MV2_WEBHOOKS: return
+    def _w(url):
+        try: requests.post(url, json=payload, timeout=8)
+        except Exception as e: health["last_error"] = f"trader webhook: {e!r}"
+    for url in MV2_WEBHOOKS:
+        threading.Thread(target=_w, args=(url,), daemon=True).start()
 hist = {}            # symbol -> deque[(ts, price)]
 last_alert = {}      # symbol -> ts
 symbols_known = set()
@@ -344,7 +373,9 @@ def pa_feats(sym, info):
         if len(closes) < 31: return None
         w = closes[-60:]; hi = max(w); lo = min(w); price = info["price"]
         upm = sum(1 for i in range(max(1, len(closes) - 15), len(closes)) if closes[i] > closes[i - 1])
-        return {"dd60": round((price / hi - 1) * 100, 2), "rec": round((price - lo) / max(hi - lo, 1e-12), 3), "upm": upm}
+        p1h = price_ago(sym, 3600, time.time())
+        c1h = round(pct(price, p1h), 2) if p1h else None
+        return {"dd60": round((price / hi - 1) * 100, 2), "rec": round((price - lo) / max(hi - lo, 1e-12), 3), "upm": upm, "c1h": c1h}
     except Exception:
         return None
 
@@ -356,6 +387,9 @@ def knife_guard(info, c):
     if r is not None and r <= c["knife_rsi"]:
         return f"سقوط حر: RSI {r:.0f} - ارتداد من RSI {c['knife_rsi']:.0f} أو أقل تاريخياً 0/7 كمل +3% خلال ساعة"
     pa = info.get("pa")
+    f1 = c.get("fall1h", 0)
+    if f1 and pa and pa.get("c1h") is not None and pa["c1h"] <= f1:
+        return f"نازلة دلوقتي: {pa['c1h']:+.1f}% في آخر ساعة - تنبيهات العملة النازلة خسّرت تاريخياً (متوسط -2.6%)"
     if pa and pa["dd60"] <= c["knife_dd"] and pa["rec"] <= c["knife_rec"]:
         return f"ارتداد ميت: لسه {abs(pa['dd60']):.0f}% تحت قمة الساعة ومرجّع {pa['rec'] * 100:.0f}% بس من الهبوط - الشكل ده 1/8 بس كمل +3% تاريخياً"
     return None
@@ -406,13 +440,18 @@ def emit_pump(sym, kind, info):
     if kind == "first":
         info["strength"] = pump_strength(info)
         if info["strength"] < c["min_strength"]: return False
+        info["rank"] = rank_score(info.get("move15"))
+        if c.get("rank_min", 0) and info["rank"] is not None and info["rank"] < c["rank_min"]: return False
         body = f"{info['move']:+.1f}% في {info['win']}د (من {fmt_price(info['ref'])}) | حجم +{info['surge_pct']:.0f}% | {fmt_usd(info['usd'])}/د"
         extra = ("\n✓ " + " | ".join(info["confirm"])) if info.get("confirm") else ""
         if info.get("warn"): extra += "\n⚠️ " + info["warn"]
         label, el = alert_context(sym, info)
         if label: extra += "\n" + label
         if el: extra += "\n" + el
-        extra += f"\n⭐ استمرارية {info['strength']}/10 (احتمال تكمل بدري، مش حجم الفرصة) | " + (pump_hist_line(info["prob"]) if up else "الإحصائية محسوبة من تنبيهات الصعود")
+        if up and info.get("rank") is not None:
+            extra += rank_line(info.get("move15"), info["strength"])
+        else:
+            extra += f"\n⭐ استمرارية {info['strength']}/10 (احتمال تكمل بدري، مش حجم الفرصة) | " + (pump_hist_line(info["prob"]) if up else "الإحصائية محسوبة من تنبيهات الصعود")
     else:
         st_ = pump_anchor[sym].get("strength"); pr_ = pump_anchor[sym].get("prob")
         body = f"قمة جديدة: {info['from_first']:+.1f}% من أول تنبيه"
@@ -425,14 +464,14 @@ def emit_pump(sym, kind, info):
         else: pump_anchor[sym]["price"] = info["price"]; pump_anchor[sym]["ts"] = now
         S["alerts"].append({"id": aid, "sym": sym, "dir": info["dir"], "price": info["price"], "ts": now, "score": 3, "kinds": ["pump"],
                             "fb": None, "r1h": None, "r24h": None, "msg": kind == "first", "strength": info["strength"], "prob": info.get("prob"),
-                            "pa": info.get("pa"),
+                            "pa": info.get("pa"), "rank": info.get("rank"), "move15": info.get("move15"),
                             "feats": {"move": info.get("move"), "surge_pct": info.get("surge_pct"), "usd": info.get("usd"),
                                       "rsi": info.get("rsi"), "brk": info.get("brk"), "h1": info.get("h1")} if kind == "first" else None})
         if kind == "first":
             mv2_notify({"type": "pump_first", "sym": sym, "dir": info["dir"], "price": info["price"], "ts": now,
                         "move": info["move"], "win": info["win"], "surge_pct": info["surge_pct"], "usd": info["usd"],
                         "strength": info["strength"], "prob": info.get("prob"), "rsi": info.get("rsi"), "warn": info.get("warn"),
-                        "explosive": bool(info.get("explosive"))})
+                        "explosive": bool(info.get("explosive")), "rank": info.get("rank"), "move15": info.get("move15")})
         save(); return True
     return False
 
@@ -480,6 +519,36 @@ def pump_strength(info):
     p = info.get("prob")
     if p is None: p = pump_prob(info); info["prob"] = p
     return max(1, min(10, int(p * 10 + 0.5)))
+
+# v8.1 move-so-far rank. Edges in % of price above the lowest 1m close of the last 15 minutes -> rank 1..10.
+RANK_EDGES = [2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 13.0, 17.0]
+# Pooled backtest (Mar-Dec 2026, 7,411 alerts, str>=5): (rank, n, % +5% within 1h, % +10% within 1h). Rank 1 shares rank 2's numbers.
+RANK_BANDS = {1: (923, 17.7, 5.6), 2: (923, 17.7, 5.6), 3: (982, 26.3, 9.0), 4: (1095, 32.1, 12.5), 5: (969, 38.3, 17.4),
+              6: (1563, 41.3, 18.9), 7: (902, 49.8, 27.5), 8: (551, 54.1, 28.9), 9: (244, 58.6, 36.1), 10: (182, 65.9, 45.1)}
+
+def move15(closes):
+    """Pure. % the latest 1m close is above the lowest 1m close of the last 15 closes. None if too short."""
+    try:
+        w = [float(x) for x in closes[-15:]]
+        if len(w) < 10 or min(w) <= 0: return None
+        return (w[-1] / min(w) - 1) * 100
+    except Exception:
+        return None
+
+def rank_score(m15):
+    """Pure. 1..10 from move-so-far %, None when unknown."""
+    if m15 is None: return None
+    r = 1
+    for e in RANK_EDGES:
+        if m15 >= e: r += 1
+    return r
+
+def rank_line(m15, old_strength):
+    r = rank_score(m15)
+    if r is None: return ""
+    n, h5, h10 = RANK_BANDS[r]
+    return (f"\n⭐ ترتيب {r}/10 (حجم الحركة في آخر 15 دقيقة: +{m15:.1f}%) | تاريخياً (باكتست n={n}): +5% خلال ساعة في {h5:.0f}%، +10% في {h10:.0f}%"
+            f"\n(نجوم الاستمرارية القديمة: {old_strength}/10)")
 
 def pump_band(p):
     for hi, n, p3, p5 in PUMP_BANDS:
@@ -563,6 +632,7 @@ def pump_scan():
                 info["confirm"] = cf["lines"]; info["warn"] = cf["warn"]; info["rsi"] = cf["rsi"]; info["brk"] = cf["brk"]; info["h1"] = cf["h1"]
             except Exception: info["confirm"] = []
             info["pa"] = pa_feats(sym, info)
+            info["move15"] = move15(closes)
             kg = knife_guard(info, c)
             if kg:
                 if now >= knife_block_until.get(sym, 0):
