@@ -25,6 +25,52 @@ burst of ~206 requests instead of ~106. Persisted cfg with the old floor migrate
 - Score relabeled استمرارية (continuation): it measures P(+3% in 1h), not opportunity size, and it is
   not monotonic (str 8 = crash-day dead cats, bucket PF 0.02). The >=5 cutoff stays validated.
 
+v8.3 (Dec 10, user instruction: "التنبيهات الحالية كويسة، انا عايز الى جانبها تنبيهات وقوائم مراقبة ابكر"):
+- NEW ⏱ EARLY LINE (ignition): a second alert channel that fires on the first minute a coin ignites -
+  not on the quiet before it (that is 🎯) and not on the continuation (that is 🚀). Rule, fixed before
+  any test: a CLOSED 1m candle up >= 3.0% on >= 3x the median volume of the previous 60 minutes, with
+  >= $50k traded in that minute; one alert per coin per 60 min; silenced when BTC is down more than 3%
+  on the day. Pre-filtered from the existing 10-second tick history (>= 2.5% up in 60s), so it costs a
+  handful of klines calls per minute, not one per coin.
+  Exam, one pass, Mar 1 - May 31 (92 days, 32 liquid pairs): 53 alerts = 0.6/day per 32 pairs, 81% of
+  them landed in the top 10% of coins by next-2h move (null = 10%), 66% in the top 5%, median next-2h
+  max move +4.6%. Same metric in the Nov 25 - Dec 9 window: 65% top-10% on 220 pairs. It did not decay.
+  Limits of that evidence: 32 pairs in the exam, n=53, and the percentile is measured inside a 32-coin
+  cross-section there versus 220 in November.
+  Labelled ⏱ بدري and sent as its own message, so it is never confused with 🚀 or 🎯.
+  Volume ceiling: 3/hour, 15/day, own counters, persisted. /set ign_on 0 or /ign turns it off.
+  Alerts only: no entry, no execution, no order, no position anywhere in this file.
+- Everything in v8.2 is included unchanged (watchlist gate, state persistence, dead-bounce window).
+
+v8.2 (Dec 10, user approval: "how do we catch a coin from the start of its rise"):
+- FIX: the dead-bounce guard now measures the window it was designed for. It used the last 61
+  entries of the 10-second price history, which is ~10 minutes at steady state (and ~60 minutes
+  only just after a restart, when the history is seeded from 1m closes), so the -4%/40% thresholds
+  were applied to a window they were never measured on. dd60/rec/upm/c1h now come from the real
+  1-minute klines already fetched for the volume check (limit raised 32 -> 62, no extra HTTP call).
+  Re-checked on the 15-day alert set: on the corrected window the guard fires on 8 of the 148 alerts
+  that reach it (5%) instead of ~15%, and its evidence is thin (train: 5 blocked, 0 reached +3%;
+  test: 3 blocked, 2 reached +3%). Thresholds left unchanged, nothing tightened.
+- FIX: the 🎯 watchlist scanner has its own gate again (cfg pre_min_strength, default 1). It was
+  sharing the 🚀 gate of min_strength=5, but its strength is round(band +3%/1h rate / 10) which is
+  1 or 2 in every band, so no 🎯 alert could ever be sent. Its message now also prints the raw
+  probability. Set pre_min_strength 2 to receive only the strongest band.
+- 🎯 gate and volume retuned with the same data, because fixing the gate alone would have flooded:
+  pre_min_p 0.14 -> 0.30, pre_max_per_hour 4 -> 1, new pre_max_per_day 10 (UTC day, persisted).
+  Replay of the real pre_scan + emit_pre on 235 pairs x 14.6 days (Nov 25 - Dec 9, 5m klines):
+  old settings 45.9 alerts/day; new settings 9.9/day, 27.1% reach +3% within 1h (n=144) vs 1.6% for
+  any quiet coin, median 19 min to +3%, median dip before the hit -0.9%. Out of sample (Oct 1-11,
+  the 60 most liquid pairs): any flat coin 0.8% reaches +3%/1h, the model at p>=0.30 16.2% (n=74),
+  but only ~1-2 alerts/day because the probability scale itself is miscalibrated out of sample -
+  treat 27% as optimistic (the fit window is the window the model was fitted on) and +5%/2h ~25% as
+  the number that held in both windows.
+- State survives restarts: STATE_FILE now defaults to $RAILWAY_VOLUME_MOUNT_PATH/state.json when a
+  volume is mounted, and the per-coin anchors, knife blocks and legacy cooldowns are written to the
+  state file instead of living only in memory. A boot counter is logged and reported in Telegram on
+  every start, together with whether the state file is on persistent storage.
+- Nothing else changes: same trigger, same guards, same strength model, same rank, same message
+  format for 🚀 alerts.
+
 v8.1 (Dec 9, user approval): NEW RANK for 🚀 first alerts, ordered by how far the coin already moved in the last 15
 minutes ("move-so-far", % above the lowest 1m close of the last 15 minutes). TRIGGER, GUARDS, LIQUIDITY, STEP ALERTS AND
 THE OLD STRENGTH GATE ARE UNCHANGED: the same alerts are sent as in v8.0. What changes: the message shows a new
@@ -67,7 +113,17 @@ from collections import deque
 import requests
 
 BASE = "https://data-api.binance.vision"   # public market data, no key, works from most hosts
-STATE_FILE = os.environ.get("STATE_FILE", "state.json")
+VOLUME = (os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or "").rstrip("/")
+# v8.2: default the state file onto the mounted volume when there is one, so settings, the alert
+# ledger and the cooldowns survive a redeploy. An explicit STATE_FILE still wins.
+STATE_FILE = os.environ.get("STATE_FILE") or ((VOLUME + "/state.json") if VOLUME else "state.json")
+
+def state_persistent():
+    """True when the state file lives on the mounted volume (so it survives redeploys)."""
+    try:
+        return bool(VOLUME) and os.path.abspath(STATE_FILE).startswith(os.path.abspath(VOLUME))
+    except Exception:
+        return False
 DEFAULTS = {
     "move1m": 2.0, "move5m": 4.0, "move1h": 8.0,   # % price move thresholds
     "volx": 4.0,            # volume spike multiple vs 20-candle average (15m candles)
@@ -90,7 +146,16 @@ DEFAULTS = {
                                #   Dec 9 study, 507 alerts: cut set 88 alerts (17%), avg -2.6%/trade, only 1 winner >+5% lost, same sign train+test.
     "rank_min": 0,             # v8.1: hide 🚀 first alerts with move-so-far rank below this (0 = off, same alerts as v8.0). 6 = about 13 alerts/day.
     "knife_rec": 0.40,         #   ... and recovered at most this fraction of the dump range. 8 cases, 1/8 reached +3% (base 70%), exit-sim PF 0.52.
-    "pre_on": True, "pre_min_p": 0.14, "pre_every": 120, "pre_top": 150, "pre_cooldown_min": 180, "pre_max_per_hour": 4, "pre_futures": True,
+    # v8.2: 🎯 has its own minimum strength (pre_min_strength); the 🚀 min_strength gate no longer applies to it
+    # v8.2: 🎯 now has its own scale and gate, and a volume ceiling that matches "few and big".
+    #   Gate 0.30 = the level that still held up out of sample (Oct 1-11: 16.2% reach +3%/1h vs 0.8% for any quiet coin).
+    #   Ceiling 1/hour + 10/day: with the old 4/hour the same data produced ~46 alerts/day.
+    "pre_on": True, "pre_min_p": 0.30, "pre_min_strength": 1, "pre_every": 120, "pre_top": 150, "pre_cooldown_min": 180,
+    "pre_max_per_hour": 1, "pre_max_per_day": 10, "pre_futures": True,
+    # v8.3 ⏱ early line (ignition): the first minute of a real move. Exam numbers in the header.
+    "ign_on": 1, "ign_move": 3.0, "ign_volx": 3.0, "ign_min_usd": 50_000.0, "ign_every": 60,
+    "ign_prefilter": 2.5, "ign_cooldown_min": 60, "ign_max_per_hour": 3, "ign_max_per_day": 15,
+    "ign_max_scan": 20, "ign_skip_pump_min": 30,
     "pump_max_per_min": 2, "pump_down": False, "legacy_signals": False,
     "min_strength": 5,      # strict: no alert of any type with ⭐ strength below this is sent (1-10, both 🚀 and 🎯)
     "cooldown_min": 60,     # same coin no more than once per this many minutes
@@ -141,12 +206,44 @@ last_alert = {}      # symbol -> ts
 symbols_known = set()
 health = {"delivered": 0, "failed": 0, "last_error": "", "fails": 0, "alerted": False, "last_ok": 0, "last_btc_warn": 0, "started": time.time()}
 
+def _restore_runtime(d):
+    """v8.2: put the cooldowns that used to be memory-only back after a restart."""
+    now = time.time()
+    an = globals().get("pump_anchor")
+    if isinstance(an, dict):
+        for sym, a in (d.get("anchors") or {}).items():
+            try:
+                if isinstance(a, dict) and now - float(a.get("ts", 0)) <= S["cfg"]["pump_reset_min"] * 60:
+                    an[sym] = a
+            except Exception: pass
+    kb = globals().get("knife_block_until")
+    if isinstance(kb, dict):
+        for k, v in (d.get("blocks") or {}).items():
+            try:
+                if float(v) > now: kb[k] = float(v)
+            except Exception: pass
+    pd_ = d.get("pre_day")                                   # v8.2: today's 🎯 count survives a redeploy
+    if isinstance(pd_, dict) and pd_.get("d") == time.strftime("%Y-%m-%d", time.gmtime(now)):
+        pre_day["d"] = pd_["d"]; pre_day["n"] = int(pd_.get("n", 0) or 0)
+    ig_ = d.get("ign_day")                                   # v8.3: today's ⏱ count survives a redeploy
+    if isinstance(ig_, dict) and ig_.get("d") == time.strftime("%Y-%m-%d", time.gmtime(now)):
+        ign_day["d"] = ig_["d"]; ign_day["n"] = int(ig_.get("n", 0) or 0)
+    for name in ("last_alert", "pre_last", "ign_last"):
+        dd = globals().get(name)
+        if isinstance(dd, dict):
+            for k, v in (d.get(name) or {}).items():
+                try:
+                    if now - float(v) < 86400: dd[k] = float(v)
+                except Exception: pass
+
 def load():
     try:
         d = json.load(open(STATE_FILE))
         S["cfg"].update(d.get("cfg", {})); S["alerts"] = d.get("alerts", [])
         S["stats"] = d.get("stats", {}); S["offset"] = d.get("offset", 0)
         S["chat_id"] = S["chat_id"] or d.get("chat_id", "")
+        S["boots"] = int(d.get("boots", 0) or 0)
+        _restore_runtime(d)
         # v7.6 migration: retuned trigger (3.0/+100% -> 2.0/+200%) unless the user /set custom values
         if S["cfg"].get("pump_pct") == 3.0 and S["cfg"].get("vol_surge_pct") == 100.0:
             S["cfg"]["pump_pct"] = 2.0; S["cfg"]["vol_surge_pct"] = 200.0
@@ -155,8 +252,14 @@ def load():
     except Exception: pass
 def save():
     with LOCK:
-        json.dump({"cfg": S["cfg"], "alerts": S["alerts"][-300:], "stats": S["stats"], "offset": S["offset"], "chat_id": S["chat_id"]},
-                  open(STATE_FILE + ".tmp", "w"), ensure_ascii=False)
+        d = {"cfg": S["cfg"], "alerts": S["alerts"][-300:], "stats": S["stats"], "offset": S["offset"],
+             "chat_id": S["chat_id"], "boots": S.get("boots", 0)}
+        for name, key in (("pump_anchor", "anchors"), ("knife_block_until", "blocks"),   # v8.2: cooldowns persist
+                          ("last_alert", "last_alert"), ("pre_last", "pre_last"), ("pre_day", "pre_day"),
+                          ("ign_last", "ign_last"), ("ign_day", "ign_day")):
+            v = globals().get(name)
+            if isinstance(v, dict): d[key] = v
+        json.dump(d, open(STATE_FILE + ".tmp", "w"), ensure_ascii=False)
         os.replace(STATE_FILE + ".tmp", STATE_FILE)
 
 # ---------- telegram ----------
@@ -364,18 +467,30 @@ def pump_decide(h, vols, now, anchor, c):
             best = {"win": w, "move": move, "ref": ref, "price": price, "surge_pct": v[0], "usd": v[1], "dir": "up" if move > 0 else "down"}
     return ("first", best) if best else (None, None)
 
-def pa_feats(sym, info):
-    """v7.8: price-action shape of an up first-alert from the 1m close history: dd60 = % under the 60m
-    close high, rec = fraction of the 60m range recovered, upm = up-minutes of the last 15. None if thin."""
+def pa_feats(sym, info, k=None):
+    """v8.2: price-action shape of an up first-alert from REAL 1-minute klines (the 60 closed minutes
+    before the current one): dd60 = % under the 60m high, rec = fraction of the 60m range recovered,
+    upm = up-minutes of the last 15, c1h = 1h change %. Falls back to the 10-second price history only
+    when klines are missing (src="tick", which is a ~10 minute window at steady state). None if thin."""
     try:
+        price = info["price"]
+        if k and len(k) >= 40:
+            seg = k[:-1][-60:]                       # drop the still-forming minute, keep 60 closed ones
+            hi = max(float(x[2]) for x in seg); lo = min(float(x[3]) for x in seg)
+            closes = [float(x[4]) for x in seg]
+            upm = sum(1 for i in range(max(1, len(closes) - 15), len(closes)) if closes[i] > closes[i - 1])
+            c1h = round(pct(price, closes[0]), 2) if len(seg) >= 60 else None
+            return {"dd60": round((price / hi - 1) * 100, 2), "rec": round((price - lo) / max(hi - lo, 1e-12), 3),
+                    "upm": upm, "c1h": c1h, "src": "1m", "bars": len(seg)}
         h = hist.get(sym)
         closes = [p for _, p in list(h)[-61:]] if h else []
         if len(closes) < 31: return None
-        w = closes[-60:]; hi = max(w); lo = min(w); price = info["price"]
+        w = closes[-60:]; hi = max(w); lo = min(w)
         upm = sum(1 for i in range(max(1, len(closes) - 15), len(closes)) if closes[i] > closes[i - 1])
         p1h = price_ago(sym, 3600, time.time())
         c1h = round(pct(price, p1h), 2) if p1h else None
-        return {"dd60": round((price / hi - 1) * 100, 2), "rec": round((price - lo) / max(hi - lo, 1e-12), 3), "upm": upm, "c1h": c1h}
+        return {"dd60": round((price / hi - 1) * 100, 2), "rec": round((price - lo) / max(hi - lo, 1e-12), 3),
+                "upm": upm, "c1h": c1h, "src": "tick"}
     except Exception:
         return None
 
@@ -476,11 +591,14 @@ def emit_pump(sym, kind, info):
     return False
 
 def fetch_vols(sym):
-    k = get("/api/v3/klines", symbol=sym, interval="1m", limit=32)
-    vols = [float(x[7]) for x in k]
-    frac = min(1.0, max(0.0, (time.time() * 1000 - k[-1][0]) / 60000))
+    """v8.2: one request, two windows. The last 32 bars feed the volume check and the confirmations
+    exactly as before; the full 62 bars give the 60-minute price-action window for pa_feats."""
+    k = get("/api/v3/klines", symbol=sym, interval="1m", limit=62)
+    k32 = k[-32:]
+    vols = [float(x[7]) for x in k32]
+    frac = min(1.0, max(0.0, (time.time() * 1000 - k32[-1][0]) / 60000))
     vols[-1] = vols[-1] / max(frac, 0.5)       # project the still-forming minute (at most 2x)
-    return vols, [float(x[4]) for x in k], [float(x[2]) for x in k]
+    return vols, [float(x[4]) for x in k32], [float(x[2]) for x in k32], k
 
 def confirmations(sym, info, closes, highs):
     """Optional extra lines, never a trigger. Only indicators that AGREE with the alert direction are shown; overbought RSI becomes a warning."""
@@ -624,14 +742,14 @@ def pump_scan():
     for i in range(0, len(ths), 10):
         for t in ths[i:i + 10]: t.start()
         for t in ths[i:i + 10]: t.join()
-    for sym, (vols, closes, highs) in res.items():
+    for sym, (vols, closes, highs, k1m) in res.items():
         kind, info = pump_decide(hist[sym], vols, now, pump_anchor.get(sym), c)
         if kind == "first":
             try:
                 cf = confirmations(sym, info, closes, highs)
                 info["confirm"] = cf["lines"]; info["warn"] = cf["warn"]; info["rsi"] = cf["rsi"]; info["brk"] = cf["brk"]; info["h1"] = cf["h1"]
             except Exception: info["confirm"] = []
-            info["pa"] = pa_feats(sym, info)
+            info["pa"] = pa_feats(sym, info, k1m)
             info["move15"] = move15(closes)
             kg = knife_guard(info, c)
             if kg:
@@ -678,6 +796,8 @@ def backtest(sym, hours=16, k=None):
 
 # ---------- 🎯 pre-breakout WATCHLIST (separate from the 🚀 filter). Low measured hit rate: shown with its historical rate. ----------
 pre_last = {}; pre_times = deque(maxlen=50)
+pre_day = {"d": "", "n": 0}      # v8.2: hard daily ceiling for 🎯 (date in UTC, count so far)
+ign_last = {}; ign_times = deque(maxlen=50); ign_day = {"d": "", "n": 0}   # v8.3 ⏱ early line
 PRE_NAMES = {"squeeze": "ضغط سعر (نطاق ضيق)", "vol_up_flat": "حجم يرتفع والسعر ثابت", "near_high": "قرب قمة 4س", "buy_flow": "شراء مسيطر", "vs_btc": "أقوى من BTC", "dormant_spike": "حجم مفاجئ في عملة هادية",
              "book": "دفتر الأوامر: طلبات شراء أكثر", "oi": "الفيوتشرز OI يزيد", "funding": "التمويل قرب الصفر/سالب"}
 def pre_features(k, bch):
@@ -746,21 +866,25 @@ def pre_hist_line(p):
 def emit_pre(sym, p, flags, price, detail):
     now = time.time(); c = S["cfg"]
     while pre_times and now - pre_times[0] > 3600: pre_times.popleft()
+    d = time.strftime("%Y-%m-%d", time.gmtime(now))          # v8.2: new UTC day -> counter resets
+    if pre_day["d"] != d: pre_day["d"] = d; pre_day["n"] = 0
+    if pre_day["n"] >= c.get("pre_max_per_day", 10): return False
     if len(pre_times) >= c["pre_max_per_hour"] or now - pre_last.get(sym, 0) < c["pre_cooldown_min"] * 60: return False
     if sym in pump_anchor: return False
     if not DRY and TOKEN and not S["chat_id"]: return False
     n, p3 = next((n, p3) for u, n, p3, *_ in PRE_BANDS if p < u) if p < PRE_BANDS[-1][0] else (PRE_BANDS[-1][1], PRE_BANDS[-1][2])
-    strength = max(1, round(p3 / 10))
-    if strength < c["min_strength"]: return False
+    strength = max(1, round(p3 / 10))          # same 1-10 scale as 🚀: p3 is already a P(+3% in 1h) in %
+    if strength < c.get("pre_min_strength", 1): return False   # v8.2: own gate; the 🚀 min_strength no longer applies
     extras = live_extras(sym, price)
     names = [PRE_NAMES[k2] + (f" {detail['buy']*100:.0f}%" if k2 == "buy_flow" else f" {detail['vs_btc']:+.1f}%" if k2 == "vs_btc" else "") for k2, v in flags.items() if v]
     names += [PRE_NAMES[k2] for k2 in ("book", "oi", "funding") if extras.get(k2)]
     aid = f"{int(now)}{sym}"
     txt = (f"🎯 {sym[:-4]}/USDT {fmt_price(price)}  (قائمة مراقبة)\n"
            + ("✓ " + " | ".join(names) + "\n" if names else "")
-           + f"⭐ قوة {strength}/10 | " + pre_hist_line(p) + "\nإشارة مراقبة وليست توقع.\n" + link(sym))
+           + f"⭐ قوة {strength}/10 (نفس مقياس 🚀) | احتمال +3% خلال ساعة: {p*100:.0f}%\n" + pre_hist_line(p)
+           + "\nإشارة مراقبة وليست توقع.\n" + link(sym))
     if send(txt, [{"text": "👍", "callback_data": f"fb:{aid}:up"}, {"text": "👎", "callback_data": f"fb:{aid}:down"}]):
-        pre_last[sym] = now; pre_times.append(now)
+        pre_last[sym] = now; pre_times.append(now); pre_day["n"] += 1
         S["alerts"].append({"id": aid, "sym": sym, "dir": "up", "price": price, "ts": now, "score": 2, "kinds": ["pre"], "fb": None, "r1h": None, "r24h": None,
                             "msg": False, "strength": strength, "prob": p, "r2h": None})
         save(); return True
@@ -811,12 +935,72 @@ def btc_guard():
         health["last_btc_warn"] = now
         send(f"⚠️ البيتكوين نزل {pct(h[-1][1], a):.1f}% في آخر ساعة. أغلب العملات غالباً بتتبعو، انتبهي.")
 
+def emit_ign(sym, price, move, vr):
+    """v8.3 ⏱ the early line: the first minute a coin ignites. Alerts only - no entry, no execution."""
+    c = S["cfg"]; now = time.time()
+    d = time.strftime("%Y-%m-%d", time.gmtime(now))
+    if ign_day["d"] != d: ign_day["d"] = d; ign_day["n"] = 0
+    if ign_day["n"] >= c["ign_max_per_day"]: return False
+    while ign_times and now - ign_times[0] > 3600: ign_times.popleft()
+    if len(ign_times) >= c["ign_max_per_hour"]: return False
+    if now - ign_last.get(sym, 0) < c["ign_cooldown_min"] * 60: return False
+    if now - last_alert.get(sym, 0) < c["ign_skip_pump_min"] * 60: return False   # 🚀 already said it
+    if not DRY and TOKEN and not S["chat_id"]: return False
+    aid = f"{int(now)}{sym}i"
+    txt = (f"⏱ بدري: {sym[:-4]}/USDT {fmt_price(price)}\n"
+           f"دقيقة واحدة {move:+.1f}% | الحجم {vr:.1f}x متوسط الساعة\n"
+           "أول دقيقة اشتغلت - تنبيه متابعة، مش توصية.\n" + link(sym))
+    if send(txt, [{"text": "👍", "callback_data": f"fb:{aid}:up"}, {"text": "👎", "callback_data": f"fb:{aid}:down"}]):
+        ign_last[sym] = now; ign_times.append(now); ign_day["n"] += 1
+        S["alerts"].append({"id": aid, "sym": sym, "dir": "up", "price": price, "ts": now, "score": 0,
+                            "kinds": ["ign"], "fb": None, "r1h": None, "r24h": None, "msg": False,
+                            "strength": 0, "prob": None, "r2h": None})
+        save(); return True
+    return False
+
+def btc24_now():
+    for t in health.get("t24") or []:
+        if t.get("symbol") == "BTCUSDT":
+            try: return float(t.get("priceChangePercent", 0))
+            except Exception: return 0.0
+    return 0.0
+
+def ign_scan():
+    """v8.3: cheap pre-filter from the 10-second tick history, then the exact rule on the last CLOSED 1m candle."""
+    c = S["cfg"]
+    if c["paused"] or not c.get("ign_on", 1): return
+    now = time.time()
+    if now - health.get("last_ign", 0) < c.get("ign_every", 60): return
+    health["last_ign"] = now
+    if btc24_now() <= -3: return                               # crash guard, same as the exam
+    cands = []
+    for s, h in list(hist.items()):
+        if not h or s == "BTCUSDT": continue
+        if qvol.get(s, 0) < c["min_qvol"]: continue
+        p60 = price_ago(s, 60, now)
+        if not p60: continue
+        if pct(h[-1][1], p60) >= c.get("ign_prefilter", 2.5): cands.append((pct(h[-1][1], p60), s))
+    for m, s in sorted(cands, reverse=True)[:int(c.get("ign_max_scan", 20))]:
+        try: k = get("/api/v3/klines", symbol=s, interval="1m", limit=62)
+        except Exception: continue
+        if not k or len(k) < 40: continue
+        row = k[-2]                                            # last CLOSED minute
+        try: o, cl, usd = float(row[1]), float(row[4]), float(row[7])
+        except Exception: continue
+        if o <= 0: continue
+        move = pct(cl, o)
+        prior = sorted(float(x[7]) for x in k[:-2][-60:])
+        med = prior[len(prior) // 2] if prior else 0.0
+        if move < c["ign_move"] or usd < c["ign_min_usd"]: continue
+        if med <= 0 or usd / med < c["ign_volx"]: continue
+        emit_ign(s, cl, move, usd / med)
+
 def follow_up():
     """Silent bookkeeping (no messages): after 1h (and 2h for 🎯) record how each alert continued; feeds /stats and the live hit-rate lines."""
     now = time.time(); changed = False; n = 0
     for a in S["alerts"]:
         if n >= 6: break
-        pre = a["kinds"] == ["pre"]
+        pre = a["kinds"][0] in ("pre", "ign")
         try:
             if a["r1h"] is None and now - a["ts"] >= 3600:
                 p = hist.get(a["sym"])
@@ -861,7 +1045,7 @@ def handle(msg):
     if cmd in ("/start", "/help"): reply("أهلاً. البوت شغال ويراقب Binance، تنبيهات بس بدون تداول.\n" + HELP)
     elif cmd == "/status":
         up = int((time.time() - health["started"]) / 60)
-        reply(f"{'⏸ موقوف' if c['paused'] else '▶️ شغال'} | عملات تحت المراقبة: {len(symbols_known)} | مدة التشغيل: {up} دقيقة\nآخر اتصال ناجح: {int(time.time()-health['last_ok']) if health['last_ok'] else '-'} ثانية\nتنبيهات وصلت فعلاً: {len(S['alerts'])} | رسائل فشلت: {health['failed']} | سعر: +{c['pump_pct']}% خلال {c['pump_wins']} دقيقة | حجم +{c['vol_surge_pct']:.0f}% | ${c['min_1m_usd']:,.0f}/د | خطوة {c['pump_step']}% | حد السيولة ${c['min_qvol']:,.0f}\n🎯 قائمة المراقبة: {'شغالة' if c['pre_on'] else 'موقوفة'} (حد الاحتمال {c['pre_min_p']}) | ⚠️ تحذير RSI عند {c['rsi_warn']:.0f} | أقل قوة للتنبيه: {c['min_strength']}/10\nأكبر حركة 5د حالياً: {top_mover()}" + (f"\nآخر خطأ: {health['last_error']}" if health['last_error'] else ""))
+        reply(f"{'⏸ موقوف' if c['paused'] else '▶️ شغال'} | عملات تحت المراقبة: {len(symbols_known)} | مدة التشغيل: {up} دقيقة\nآخر اتصال ناجح: {int(time.time()-health['last_ok']) if health['last_ok'] else '-'} ثانية\nتنبيهات وصلت فعلاً: {len(S['alerts'])} | رسائل فشلت: {health['failed']} | سعر: +{c['pump_pct']}% خلال {c['pump_wins']} دقيقة | حجم +{c['vol_surge_pct']:.0f}% | ${c['min_1m_usd']:,.0f}/د | خطوة {c['pump_step']}% | حد السيولة ${c['min_qvol']:,.0f}\n🎯 قائمة المراقبة: {'شغالة' if c['pre_on'] else 'موقوفة'} (حد الاحتمال {c['pre_min_p']}) | ⚠️ تحذير RSI عند {c['rsi_warn']:.0f} | أقل قوة للتنبيه: {c['min_strength']}/10\nأكبر حركة 5د حالياً: {top_mover()}\n⏱ الخط البدري: {'شغال' if c.get('ign_on', 1) else 'موقوف'} ({ign_day['n']}/{c['ign_max_per_day']} النهارده) | 💾 الحالة: {'محفوظة' if state_persistent() else 'مش محفوظة'} ({STATE_FILE}) | تشغيل رقم {S.get('boots', 0)}" + (f"\nآخر خطأ: {health['last_error']}" if health['last_error'] else ""))
     elif cmd == "/test":
         ok = send("🧪 تنبيه تجريبي: BTC/USDT\n🔥 قوية: حجم: 5x المعتاد، اختراق\nلو وصلتك الرسالة دي والأزرار، التنبيهات بتشتغل.", [{"text": "👍 مفيد", "callback_data": "fb:test:up"}, {"text": "👎 مش مفيد", "callback_data": "fb:test:down"}])
         if not ok: print("test failed")
@@ -869,6 +1053,9 @@ def handle(msg):
     elif cmd == "/pause": c["paused"] = True; save(); reply("تم الإيقاف المؤقت.")
     elif cmd == "/resume": c["paused"] = False; save(); reply("رجع يشتغل.")
     elif cmd == "/pre": c["pre_on"] = not c["pre_on"]; save(); reply("🎯 قائمة المراقبة: " + ("شغالة" if c["pre_on"] else "موقوفة"))
+    elif cmd == "/ign":
+        c["ign_on"] = 0 if c.get("ign_on", 1) else 1; save()
+        reply("⏱ الخط البدري: " + ("شغال" if c["ign_on"] else "موقوف"))
     elif cmd == "/mode":
         target = parts[1] if len(parts) > 1 and parts[1] in ("strong", "all") else ("all" if c["min_score"] == 3 else "strong")
         c["min_score"] = 3 if target == "strong" else 1; last_alert.clear(); pump_anchor.clear(); save(); reply("تمام: " + ("القوية بس" if target == "strong" else "كل التنبيهات"))
@@ -954,7 +1141,7 @@ def cycle():
             for t in health["t24"]: qvol[t["symbol"]] = float(t["quoteVolume"])
         if not health.get("seeded") and qvol:
             health["seeded"] = True; seed_hist()
-        pump_scan(); pre_scan()
+        pump_scan(); pre_scan(); ign_scan()
         if c["legacy_signals"]:
             tk = [{"symbol": s, "lastPrice": h[-1][1], "quoteVolume": qvol.get(s, 0)} for s, h in hist.items() if h]
             quick = quick_scan(tk)
@@ -994,7 +1181,15 @@ def main():
                                           {"command": "resume", "description": "تشغيل"}, {"command": "pre", "description": "تبديل قائمة المراقبة 🎯"},
                                           {"command": "mode", "description": "تبديل الوضع"}, {"command": "settings", "description": "الإعدادات"}])
         except Exception as e: print("setMyCommands fail", e)
-    check_listings(); send("✅ البوت اشتغل ويراقب Binance. اكتبي /help للأوامر.") if S["chat_id"] or DRY else print("Waiting for /start in Telegram...")
+    check_listings()
+    S["boots"] = int(S.get("boots", 0)) + 1; save()
+    on_vol = state_persistent()
+    print(f"[boot #{S['boots']}] state={STATE_FILE} persistent={on_vol}", flush=True)
+    _boot = (f"🔄 تشغيل رقم {S['boots']}.\n"
+             + ("💾 الإعدادات وسجل التنبيهات محفوظين على مساحة دائمة." if on_vol else
+                "⚠️ الإعدادات وسجل التنبيهات مش محفوظين: أي نشر هيمسحهم. ركبي Volume في Railway وحددي STATE_FILE."))
+    if S["chat_id"] or DRY: send("✅ البوت اشتغل ويراقب Binance. اكتبي /help للأوامر.\n" + _boot)
+    else: print("Waiting for /start in Telegram..."); print(_boot)
     t0 = time.time()
     while True:
         loop = time.time(); cycle()
